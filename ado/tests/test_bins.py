@@ -342,3 +342,25 @@ def test_fleet_groups_reviews_by_shared_item_and_author(monkeypatch, tmp_path):
     pilot = fleet.Pilot.__new__(fleet.Pilot)
     pilot.c = {"triggers": ["review", "rereview"]}
     assert pilot.trigger(g)[1] == "fleet-wi-9249@review-1-2"
+
+
+def test_fleet_old_counts_from_when_i_was_last_assigned(tmp_path, monkeypatch):
+    """Over OLD days since I was last assigned, whatever the created date: stale. Taking it back starts over."""
+    import datetime
+    from ado import load
+    fleet = load("fleet")
+    day = lambda n: (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=n)).strftime("%Y-%m-%dT%H:%M:%S.5Z")
+    me_, other = {"uniqueName": "Me@X.no"}, {"uniqueName": "other@x.no"}
+    upd = lambda who, n: {"fields": {"System.AssignedTo": {"newValue": who}, "System.ChangedDate": {"newValue": day(n)}}}
+    history = {1: [upd(me_, 90)],                               # mine for 90 days
+               2: [upd(me_, 90), upd(other, 60), upd(me_, 5)],  # back to me 5 days ago
+               3: [upd(other, 90)]}                             # no sign of me: left alone
+    monkeypatch.setattr(fleet, "me", lambda: ("id", "me@x.no"))
+    monkeypatch.setattr(fleet, "rest", lambda path, *a, **k: {"value": history[int(path.split("/")[2])]})
+    fleet._since.clear()
+    assert fleet.overdue([1, 2, 3]) == [1]
+    history[1].append(upd(me_, 0))  # fleet wi 1 take
+    fleet._since.pop(1)
+    assert fleet.overdue([1, 2, 3]) == []
+    fleet.overdue([2])
+    assert set(fleet._since) == {2}  # left me: forgotten, so a later assignment is read fresh

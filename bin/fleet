@@ -4,8 +4,8 @@
 # background Claude agent.
 #
 # Shares tracker, auth and PR plumbing with wf/wp/wr (bin/wf, bin/wr). Whole
-# org: work items assigned to me in To Do/Doing, active PRs I haven't approved, my own
-# active PRs, and fleet agents whose item/PR has left the list.
+# org: work items assigned to me in To Do/Doing (over OLD days: fleet takes me off them, and
+# offers them back), active PRs I haven't approved, my own active PRs, and fleet agents whose item/PR has left the list.
 #
 # Type:
 #
@@ -62,11 +62,12 @@ wf, wp, wr, wi, chores = load("wf"), load("wp"), load("wr"), load("wi"), load("c
 A, rest, me = wp.A, wr.rest, wr.me
 
 STATES = ("Doing", "To Do")
-OLD = 45  # days: work items created before this only show as one row that opens their query
+OLD = 45  # days: a work item assigned to me longer than this loses me as assignee (Released); taking it back restarts the clock
 REFRESH = 15  # seconds between data refreshes
 SKIP = "--dangerously-skip-permissions"  # every agent fleet starts, and every one dispatched from agent view
 WRITE = 15    # seconds between state file writes
 OUT = os.path.expanduser(os.environ.get("FLEET_OUT", "~/.cache/fleet"))
+RELEASED = os.path.join(OUT, "released.json")  # {id: unix time fleet unassigned me}
 ROOTS = [os.path.expanduser(p) for p in os.environ.get("FLEET_ROOTS", "~/visense").split(":") if p]
 HOME = ROOTS[0]
 WI = os.path.join(os.path.dirname(os.path.realpath(__file__)), "wi")
@@ -195,12 +196,94 @@ def unfold(m):
     m.done_children = sum(k.done for k in kids)
 
 
-class Old:
-    """The one row for my To Do/Doing work items older than OLD days: enter opens their query."""
-    def __init__(self, n):
-        self.n, self.id, self.key, self.title = n, None, "fleet-old", f"{n} gamle work items tildelt meg"
-        self.url = f"{A().org}/{urllib.parse.quote(A().project)}/_queries/query/?wiql=" \
-            + urllib.parse.quote(wiql(f"[System.CreatedDate] < @Today - {OLD}"))
+class Gone:
+    """A work item fleet took me off (assigned to me over OLD days): enter/m → t takes it back."""
+    def __init__(self, it, at):
+        self.it, self.at = it, at  # at: unix time I was unassigned, None while I still have it (fleet ls)
+        self.id, self.title, self.url, self.project, self.type = it.id, it.title, it.url, it.project, it.type
+        self.key = f"fleet-gone-{it.id}"
+
+
+class Released:
+    """The header over Gone items: →/← or enter folds them (folded when fleet starts)."""
+    def __init__(self, items):
+        self.items, self.n = items, len(items)
+        self.id, self.key, self.url = "released", "fleet-released", None
+        self.title = f"{self.n} saker fjernet fra meg (tildelt meg over {OLD} dager)"
+
+
+_since = {}  # {id: when I was last assigned it}, for my items created over OLD days ago
+
+
+def assigned_at(id):
+    """When the work item was last assigned to me (its latest AssignedTo change to me), or None."""
+    if id not in _since:
+        at = None
+        for u in rest(f"wit/workItems/{id}/updates", scope="org")["value"]:
+            f = u.get("fields") or {}
+            nv = (f.get("System.AssignedTo") or {}).get("newValue")
+            if isinstance(nv, dict) and (nv.get("uniqueName") or "").lower() == me()[1]:
+                at = (f.get("System.ChangedDate") or {}).get("newValue") or u.get("revisedDate")
+        _since[id] = ts(at)
+    return _since[id]
+
+
+def overdue(ids):
+    """Those of ids I've been assigned over OLD days. Unknown assignment date: not stale."""
+    for i in set(_since) - set(ids):
+        del _since[i]  # left me: if it comes back, it's a new assignment
+    cut = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=OLD)
+    with concurrent.futures.ThreadPoolExecutor(8) as ex:
+        ats = list(ex.map(assigned_at, ids))
+    return [i for i, at in zip(ids, ats) if at and at < cut]
+
+
+def read_released():
+    try:
+        with open(RELEASED) as f:
+            return {int(k): v for k, v in json.load(f).items()}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_released(d):
+    os.makedirs(OUT, exist_ok=True)
+    with open(RELEASED + ".tmp", "w") as f:
+        json.dump({str(k): v for k, v in d.items()}, f)
+    os.replace(RELEASED + ".tmp", RELEASED)
+
+
+def release(ids):
+    """Take me off the work items as assignee and remember when, so the list can offer them back."""
+    log = read_released()
+    for i in ids:
+        A().rest(f"wit/workitems/{i}", [{"op": "add", "path": "/fields/System.AssignedTo", "value": ""}],
+                 "PATCH", ctype="application/json-patch+json")
+        log[i] = time.time()
+        write_released(log)
+
+
+def released(keep):
+    """Gone: what fleet took me off that's still unassigned and open, newest first; keep (stale ids I
+    still have, when fleet didn't release them) first. Forgets the rest."""
+    log = read_released()
+    its = {t.id: t for t in wf.many(sorted(set(log) | set(keep)))}
+    open_ = lambda t: t and not t.done and (t.id in keep or not t.assignee)
+    if any(not open_(its.get(i)) for i in log):
+        write_released({i: at for i, at in log.items() if open_(its.get(i)) and i not in keep})
+    return [Gone(its[i], None) for i in keep if open_(its.get(i))] \
+        + [Gone(its[i], at) for i, at in sorted(log.items(), key=lambda x: -x[1]) if i not in keep and open_(its.get(i))]
+
+
+def take(g):
+    """Assign me the work item again: its OLD days start over."""
+    A().rest(f"wit/workitems/{g.id}", [{"op": "add", "path": "/fields/System.AssignedTo", "value": me()[1]}],
+             "PATCH", ctype="application/json-patch+json")
+    log = read_released()
+    if log.pop(g.id, None) is not None:
+        write_released(log)
+    _since.pop(g.id, None)
+    return f"✓ #{g.id} tildelt meg igjen ({OLD} nye dager)"
 
 
 def wiql(when):
@@ -209,14 +292,22 @@ def wiql(when):
             + ", ".join(f"'{s}'" for s in STATES) + f") AND {when} ORDER BY [System.CreatedDate] DESC")
 
 
-def work():
-    """(items, Old): my work items in To Do/Doing across the org created the last OLD days: those in
+def work(free=False):
+    """(items, Released): my work items in To Do/Doing across the org assigned to me the last OLD days: those in
     the project's current sprint first (Work.current), then the rest; within each my bugs first, then
     Doing, then by id. Tasks under a map, spec or Issue/Bug only show as its children; the parent is
-    listed even if not mine, and is current if it or one of my tasks under it is."""
+    listed even if not mine, and is current if it or one of my tasks under it is. Those assigned to me
+    longer, whatever sprint they're in: free takes me off them (release), else they're only listed as Gone."""
     q = lambda when: [w["id"] for w in rest("wit/wiql", {"query": wiql(when)}, scope="org")["workItems"]]
-    ids, old = q(f"[System.CreatedDate] >= @Today - {OLD}"), Old(len(q(f"[System.CreatedDate] < @Today - {OLD}")))
+    ids, older = q(f"[System.CreatedDate] >= @Today - {OLD}"), q(f"[System.CreatedDate] < @Today - {OLD}")
+    old = overdue(older)  # created later than that, it can't have been mine longer
+    ids += [i for i in older if i not in old]
+    if free and old:
+        release(old)
+        for i in old:
+            _since.pop(i, None)
     wf._cache.clear()
+    gone = Released(released([] if free else old))
     its = wf.many(ids)
     wf.fetch([p for t in its for p in t.links(wf.PARENT)])
     heads = {p.id: p for t in its for p in wf.many(t.links(wf.PARENT)) if head(p)}
@@ -236,7 +327,7 @@ def work():
     for p in {w.project for w in items if not w.current}:
         iterations(p)  # warm the cache by_iteration reads, so drawing the list never waits on ADO
     return sorted(items, key=lambda w: (not w.current, not (w.id in ids and w.type.lower() == "bug"),
-                                        STATES.index(w.state) if w.state in STATES else 9, w.id)), old
+                                        STATES.index(w.state) if w.state in STATES else 9, w.id)), gone
 
 
 def sprints(projects):
@@ -568,7 +659,7 @@ def accept(x, agents=True):
 
 class Snapshot:
     def __init__(self, items=(), prs=(), agents_=None, at=0.0, error="", mine_=(), old=None):
-        self.old = old  # Old, or None before the first fetch
+        self.old = old  # Released, or None before the first fetch
         self.items, self.prs, self.agents, self.at, self.error = list(items), list(prs), agents_ or {}, at, error
         self.mine = list(mine_)  # Mine
         self.groups = []  # Group: review PRs that share a work item
@@ -582,11 +673,12 @@ class Snapshot:
 
 
 def snapshot(everyone, clean=False):
-    """Everything the list shows. clean: also remove worktrees of Done items and gone PRs, and stale orphans, where it's safe."""
+    """Everything the list shows. clean: also take me off work items I've had over OLD days, and remove
+    worktrees of Done items and gone PRs, and stale orphans, where it's safe."""
     raw = sessions()
     try:
         prs = active()
-        items, old = work()
+        items, old = work(free=clean)
         s = Snapshot(items, reviews(prs, everyone), agents(raw), time.time(), mine_=mine(prs), old=old)
         with concurrent.futures.ThreadPoolExecutor(8) as ex:
             list(ex.map(link_items, s.prs))
@@ -1962,6 +2054,10 @@ def menu(x, pilot=None):
              f"opprett {what} for «{x.title[:40]}»?"),
             ("x", "avvis (foreslås ikke igjen)", lambda: wp.skip(x.id), False),
             *([("o", "åpne run", lambda: subprocess.run(["open", x.url]) and "", False)] if x.url else [])])
+    if isinstance(x, Gone):
+        return (f"#{x.id} {x.title[:50]}", [
+            ("t", f"ta tilbake (tildel meg, {OLD} nye dager)", lambda: take(x), False),
+            ("o", "åpne i nettleser", lambda: subprocess.run(["open", x.url]) and "", False)])
     if isinstance(x, Orphan):
         return (f"{x.name} ({x.state})", [
             ("x", "fjern sesjonen (stop + rm)", lambda: end(x), False),
@@ -2191,7 +2287,7 @@ def child_row(snap, t, last, pad, quiet=False):
 
 
 def iteration_row(snap, g, folded):
-    """«▸ Sprint 18  3  14.10–27.10  ● 1  ▶ 1» — grey like the old ones' row it sits by; folded, it still says
+    """«▸ Sprint 18  3  14.10–27.10  ● 1  ▶ 1» — grey like the released row it sits by; folded, it still says
     what's in Doing and which agents run or wait."""
     parts = [("▸ " if folded else "▾ ", "dim"), (g.label, "dim"), (f"  {len(g.items)}", "dim")] \
         + ([(f"  {g.dates}", "dim")] if g.dates else [])
@@ -2279,14 +2375,20 @@ def lines(snap, everyone, open_=(), done=False):
         item(w)
     if not now:
         out.append(([("  ingen", "dim")], None))
-    for label, dates, ws in by_iteration(later):  # the rest, at the bottom with the old ones: folded, grey
+    for label, dates, ws in by_iteration(later):  # the rest, at the bottom over the released ones: folded, grey
         g = Iteration(label, dates, ws)
         out.append((iteration_row(snap, g, g.id not in open_), g))
         if g.id in open_:
             for w in ws:
                 item(w, g)
     if snap.old and snap.old.n:
-        out.append(([(f"… {snap.old.title} (eldre enn {OLD} dager)", "dim"), ("  → åpne query", "dim")], snap.old))
+        r = snap.old
+        out.append(([("▸ " if r.id not in open_ else "▾ ", "dim"), (r.title, "dim")], r))
+        if r.id in open_:
+            for n, g in enumerate(r.items):
+                when = datetime.datetime.fromtimestamp(g.at).strftime("%d.%m") if g.at else "tildelt meg ennå"
+                out.append(([("  " + ("└ " if n == len(r.items) - 1 else "├ "), "dim"), (f"#{g.id:<5} ", "dim"),
+                             (bare(g.title), "flex-dim"), (f"  {when}", "dim"), ("  enter: ta tilbake", "dim")], g))
     out.append(([], None))
     who = "alle andres" if everyone else "der jeg er reviewer"
     prs = [r for r in snap.prs if reviewed(r) == done]
@@ -2427,11 +2529,12 @@ def write_state(snap, everyone, open_=(), cur=None, msg="", done=False):
     state = {
         "updated": now, "dataAt": snap.at, "error": snap.error or None, "message": msg or None,
         "allPrs": everyone, "reviewedView": done, "selected": cur.key if cur else None, "unfoldedMaps": sorted(i for i in open_ if isinstance(i, int)),
-        "unfoldedIterations": sorted(i[5:] for i in open_ if isinstance(i, str)),
+        "unfoldedIterations": sorted(i[5:] for i in open_ if isinstance(i, str) and i.startswith("iter:")),
         "workItems": [work_json(snap, w) for w in snap.items if w.current]
         + [dict(work_json(snap, w), iterationLabel=label, iterationDates=dates or None)
            for label, dates, ws in by_iteration([w for w in snap.items if not w.current]) for w in ws],
-        "oldWorkItems": {"count": snap.old.n, "query": snap.old.url} if snap.old else None,
+        "releasedWorkItems": [{"id": g.id, "title": g.title, "url": g.url, "releasedAt": g.at,
+                               "takeBack": f"fleet wi {g.id} take"} for g in snap.old.items] if snap.old else None,
         "pullRequests": [{"id": r.id, "title": r.title, "project": r.project, "repo": r.repo,
                           "author": r.who, "source": r.source, "target": r.target, "url": r.url,
                           "imReviewer": r.asked, "myVote": r.vote, "reviewed": reviewed(r), "agent": agent_name(r),
@@ -2842,12 +2945,17 @@ def tui(scr, a):
                 pop = opt[2]()
             else:
                 act(opt[2])
-        elif isinstance(cur, Old):
-            if k in (10, 13, curses.KEY_ENTER):
-                subprocess.run(["open", cur.url])
+        elif isinstance(cur, Released):
+            if k in (10, 13, curses.KEY_ENTER, ord(" "), curses.KEY_RIGHT, ord("l")):
+                open_ ^= {cur.id} if k in (10, 13, curses.KEY_ENTER, ord(" ")) else {cur.id} - open_
+            elif k in (curses.KEY_LEFT, ord("h")):
+                open_.discard(cur.id)
+        elif isinstance(cur, Gone) and k in (curses.KEY_LEFT, ord("h")):
+            open_.discard("released")
+            key = "fleet-released"
         elif k == ord("m"):
             pop = menu(cur, pilot)
-        elif isinstance(cur, (Cleanup, Orphan, Bundle, Proposal)) and k in (10, 13, curses.KEY_ENTER, ord("v")):
+        elif isinstance(cur, (Cleanup, Orphan, Bundle, Proposal, Gone)) and k in (10, 13, curses.KEY_ENTER, ord("v")):
             pop = menu(cur)
         elif k in (10, 13, curses.KEY_ENTER):
             pop = start_menu(cur, s.agents)
@@ -2879,7 +2987,7 @@ def cmd_ls(a):
     if s.error:
         die(s.error)
     open_ = {w.id for w in s.items} | {Iteration(l, d, ws).id for l, d, ws in by_iteration(
-        [w for w in s.items if not w.current])} if a.unfold else ()
+        [w for w in s.items if not w.current])} | {"released"} if a.unfold else ()
     for parts, _ in lines(s, a.all, open_, a.reviewed):
         print(paint(parts, min(shutil.get_terminal_size((100, 20)).columns, 140)))
 
@@ -3030,6 +3138,8 @@ def cmd_pr(a):
 
 
 def cmd_wi(a):
+    if a.action == "take":
+        return run_action(take, find_work(a.id))
     w = find_work(a.id)
     if a.action == "sprint":
         step = {"next": 1, "neste": 1, "prev": -1, "forrige": -1}.get(" ".join(a.value))
@@ -3065,9 +3175,13 @@ GUIDE = """\
 {b}LISTA{r}
   Work items   tildelt meg, state To Do eller Doing. Doing først (●, To Do ○), så ▸/▾ på kart/spec. Tickets: ○ ledig ▶ tatt ⏸ blokkert ✓ done.
                Først nåværende sprint (eller kart/spec/Issue med en task av meg i den).
-               Andre iterasjoner nederst, over de gamle: én grå rad per iterasjon i datorekkefølge, «ingen sprint»
+               Andre iterasjoner nederst, over de fjernede: én grå rad per iterasjon i datorekkefølge, «ingen sprint»
                sist. Foldet inn ved start (→/← eller enter); innfoldet viser den ● Doing, ▶ agenter som kjører og
                ⏸ som venter. Itemene er grå, unntatt PR-, agent- og autopilot-merker. m → i flytter sprint.
+  Fjernet      tildelt meg over {old} dager (siden jeg sist ble tildelt, uansett sprint): fleet fjerner meg som assignee
+               og lister dem under «fjernet fra meg» nederst (foldet; →/← eller enter). enter/m → t tar saken tilbake
+               (tildeler meg igjen, {old} nye dager); `fleet wi <id> take` gjør det samme. Lukket eller tildelt
+               andre: borte fra lista. `fleet ls` fjerner ingen, den bare viser dem.
   PRer         aktive, ikke draft, ikke mine. To sider, ←/→ i lista / -R bytter:
                  å reviewe  ikke reviewa ennå, eller forfatteren har pushet siden (🔁) etter ⏸/✗/bare
                             kommentarer; autopilot tar re-review på dem
@@ -3106,6 +3220,7 @@ GUIDE = """\
                             godkjenn · sett auto-complete · fullfør nå (feiler om noe blokkerer) · forlat
   fleet wi <id> state [S]   sett state S (uten S: list typens states)
   fleet wi <id> sprint      flytt til prosjektets nåværende sprint (default-teamet)
+  fleet wi <id> take        tildel meg igjen en sak fleet fjernet meg fra ({old} nye dager)
   fleet wi <id> sprint next|prev  flytt til sprinten etter/før itemets egen (eller nåværende); finnes den ikke, opprettes den
   fleet code <id> [-n N]    VS Code i itemets worktree, med .env* kopiert fra hovedtreet
   fleet clean [-n]          fjern worktrees for Done work items og borte PRer der ingenting kan gå tapt
@@ -3129,6 +3244,7 @@ GUIDE = """\
               work item  t triage (Issue/Bug: `wi triage` her i terminalen, y skriver til ADO) ·
                          s endre status (1–9) · i sprint: nåværende/neste/forrige (lages om den mangler) · g agent · v VS Code ·
                          z demp/slå på auto-triage · n triager nå (utriagerte) · o åpne
+              fjernet    (under «fjernet fra meg»; enter gjør det samme) t ta tilbake · o åpne
               min PR     f fix-agent · u auto-complete · b bygg på nytt (utløpt) · c complete · x abandon ·
                          p post svar-utkastet · z demp/slå på autopilot · n kjør auto nå · o åpne
               agent      x fjern (stop + rm) · s stopp
@@ -3228,7 +3344,7 @@ def cmd_help(a):
     print(GUIDE.format(b="\033[1m" if on else "", r="\033[0m" if on else "", org=A().org,
                        refresh=REFRESH, write=WRITE, home=short(HOME), out=short(OUT), agents=AGENTS,
                        d="\033[2m" if on else "", log=short(LOG), config=short(CONFIG),
-                       state=short(Pilot.PATH), grace=GRACE // 3600, **pilot_help()))
+                       state=short(Pilot.PATH), grace=GRACE // 3600, old=OLD, **pilot_help()))
 
 
 def pilot_help():
@@ -3282,9 +3398,10 @@ def main():
     s.add_argument("action", choices=("approve", "auto", "complete", "abandon", "rebuild"))
     s.set_defaults(fn=cmd_pr)
 
-    s = sub.add_parser("wi", help="act on a work item: state <State> (none: list states), sprint [next|prev]")
+    s = sub.add_parser("wi", help="act on a work item: state <State> (none: list states), sprint [next|prev], "
+                                  "take (assign me again)")
     s.add_argument("id", type=int)
-    s.add_argument("action", choices=("state", "sprint"))
+    s.add_argument("action", choices=("state", "sprint", "take"))
     s.add_argument("value", nargs="*")
     s.set_defaults(fn=cmd_wi)
 

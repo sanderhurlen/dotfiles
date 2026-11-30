@@ -110,9 +110,11 @@ _bins_wp() {
     'live:live list, space approves'
     'ls:list runs once'
     'approve:approve pending approvals on a run'
-    'follow:notify when the run waits for approval or finishes; again to stop'
+    'follow:notify when the run waits for approval or finishes, confetti when green; again to stop'
     'fix:background Claude agent fixing a failed run'
     'watch:==SUPPRESS=='
+    'issues:warnings and errors in a run, or in each pipeline'\''s last finished run'
+    'upkeep:pipeline warnings → proposals; --ok\: Issue per problem, Task + fleet agent per repo'
     'open:open run in browser'
     'help:forklaring av kommandoer og taster'
   )
@@ -127,8 +129,10 @@ _bins_wp() {
     (follow) _arguments '1:id: ' ;;
     (fix) _arguments '1:id: ' '(-n --dry-run)'{-n,--dry-run}'[print the command, don'\''t start it]' ;;
     (watch) ;;
+    (issues) _arguments '1::id: ' '(-A --all)'{-A,--all}'[whole project, not just this repo]' '(-p --pipeline)'{-p,--pipeline}'[pipeline name contains]:pipeline: ' '(-b --branch)'{-b,--branch}'[]:branch: ' '(-m --mine)'{-m,--mine}'[]' '(-w --waiting)'{-w,--waiting}'[only runs waiting for approval]' '(-n --count)'{-n,--count}'[]:count: ' '(-g --group)'{-g,--group}'[grouped per pipeline, 3 newest runs each]' ;;
+    (upkeep) _arguments '(-A --all)'{-A,--all}'[whole project, not just this repo]' '(-p --pipeline)'{-p,--pipeline}'[pipeline name contains]:pipeline: ' '(-b --branch)'{-b,--branch}'[]:branch: ' '(-m --mine)'{-m,--mine}'[]' '(-w --waiting)'{-w,--waiting}'[only runs waiting for approval]' '(-n --count)'{-n,--count}'[]:count: ' '(-g --group)'{-g,--group}'[grouped per pipeline, 3 newest runs each]' '--dry-run[find, but don'\''t save the proposals]' '--ok[create the proposal'\''s Issue, Tasks and agents]:KEY: ' '--no-agents[with --ok\: Issue and Tasks, no agents]' '--skip[don'\''t propose it again]:KEY: ' '--notify[macOS notification for new proposals (launchd)]' ;;
     (open) _arguments '1:id: ' ;;
-    (help) _arguments '1::topic:(live ls approve follow fix watch open help)' ;;
+    (help) _arguments '1::topic:(live ls approve follow fix watch issues upkeep open help)' ;;
   esac
 }
 
@@ -173,8 +177,8 @@ _bins_fleet() {
     'review:background agent reviewing a PR'
     'fix:background agent fixing my PR\: conflicts, failing build, review comments'
     'prune:remove finished fleet agents whose item/PR is gone from the list'
-    'pr:act on a PR\: approve, auto(-complete), complete, abandon'
-    'wi:act on a work item\: state <State> (none\: list states), sprint'
+    'pr:act on a PR\: approve, auto(-complete), complete, abandon, rebuild (expired build)'
+    'wi:act on a work item\: state <State> (none\: list states), sprint \[next|prev\], take (assign me again)'
     'code:open VS Code in a work item'\''s worktree, copying .env* from the main checkout'
     'clean:remove worktrees of Done work items and gone PRs where nothing can be lost'
     'help:forklaring (norsk)'
@@ -184,14 +188,14 @@ _bins_fleet() {
   fi
   local sub=$words[2]; shift words; (( CURRENT-- ))
   case $sub in
-    (live) _arguments '(-a --all)'{-a,--all}'[all others'\'' PRs, not just where I'\''m reviewer]' '--no-split[don'\''t open the claude agents pane in Ghostty]' '(-q --quiet)'{-q,--quiet}'[no notification when an agent needs me]' '--no-clean[don'\''t remove finished worktrees and orphan agents]' '--no-autopilot[start no agents by itself this session]' ;;
-    (ls) _arguments '(-a --all)'{-a,--all}'[]' '(-u --unfold)'{-u,--unfold}'[show maps'\'' and specs'\'' open tickets]' ;;
+    (live) _arguments '(-a --all)'{-a,--all}'[all others'\'' PRs, not just where I'\''m reviewer]' '--no-split[don'\''t open the claude agents pane in Ghostty]' '(-q --quiet)'{-q,--quiet}'[no notification when an agent needs me]' '--no-clean[don'\''t remove finished worktrees and orphan agents]' '--no-autopilot[start no agents by itself this session]' '(-R --reviewed)'{-R,--reviewed}'[start on the PRs I'\''ve reviewed (R toggles)]' ;;
+    (ls) _arguments '(-a --all)'{-a,--all}'[]' '(-R --reviewed)'{-R,--reviewed}'[the PRs I'\''ve reviewed, not those left to review]' '(-u --unfold)'{-u,--unfold}'[show maps'\'' and specs'\'' open tickets, and other iterations'\'' items]' ;;
     (go) _arguments '1:id:_bins_items' '(-n --dry-run)'{-n,--dry-run}'[print the command, start nothing]' ;;
     (review) _arguments '1:id:_bins_prs' '(-n --dry-run)'{-n,--dry-run}'[print the command, start nothing]' ;;
     (fix) _arguments '1:id:_bins_prs' '(-n --dry-run)'{-n,--dry-run}'[print the command, start nothing]' ;;
     (prune) _arguments '(-n --dry-run)'{-n,--dry-run}'[only list]' '--id[remove this one session (id or name), running or not]:id: ' ;;
-    (pr) _arguments '1:id:_bins_prs' '2:action:(approve auto complete abandon)' ;;
-    (wi) _arguments '1:id:_bins_items' '2:action:(state sprint)' '*:value: ' ;;
+    (pr) _arguments '1:id:_bins_prs' '2:action:(approve auto complete abandon rebuild)' ;;
+    (wi) _arguments '1:id:_bins_items' '2:action:(state sprint take)' '*:value: ' ;;
     (code) _arguments '1:id:_bins_items' '-n[which worktree, when there are several]:n: ' ;;
     (clean) _arguments '(-n --dry-run)'{-n,--dry-run}'[only list what would go and what'\''s in the way]' '--force[remove this one anyway (uncommitted changes are lost)]:WORKTREE: ' ;;
     (help) ;;
