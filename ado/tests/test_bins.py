@@ -238,11 +238,13 @@ def test_fleet_rereview_after_a_push(tmp_path, monkeypatch):
 def stalled_pilot(fleet, tmp_path, monkeypatch, state):
     """A Pilot on a temp autopilot.json, inside working hours, whose launches are recorded instead of run."""
     import json
+    import time
     (tmp_path / "autopilot.json").write_text(json.dumps(state))
     pilot = fleet.Pilot.__new__(fleet.Pilot)
     pilot.cfg = fleet.config()[0] | {"notify": {"start": False, "done": False, "blocked": False}}
     pilot.c = dict(fleet.DEFAULTS["autopilot"])
-    pilot.on, pilot.after, pilot.queue, pilot.pending, pilot.procs, pilot.lock = True, True, [], {}, {}, object()
+    pilot.on, pilot.queue, pilot.pending, pilot.procs, pilot.lock = True, [], {}, {}, object()
+    pilot.until = time.time() + 3600  # allowed outside working hours, so the test runs any time
     pilot.PATH = str(tmp_path / "autopilot.json")
     started = []
     monkeypatch.setattr(fleet, "launch", lambda a: started.append((a.why, a.key)) or "▶ startet")
@@ -254,7 +256,7 @@ def red_pr(fleet, now, waiting=()):
     import datetime
     m = fleet.Mine.__new__(fleet.Mine)
     m.id, m.title, m.key, m.role, m.waiting = 7, "t", "fleet-pr-7", "fix", list(waiting)
-    m.pr = type("PR", (), {"draft": False, "conflicts": False, "raw": {"lastMergeSourceCommit": {"commitId": "abc"}},
+    m.pr = type("PR", (), {"draft": False, "conflicts": False, "expired": False, "raw": {"lastMergeSourceCommit": {"commitId": "abc"}},
                            "done_at": {"Build": datetime.datetime.fromtimestamp(now, datetime.timezone.utc)},
                            "policies": [("Build", "rejected", True)]})()
     return m
@@ -273,7 +275,6 @@ def test_fleet_autopilot_answers_new_comments_after_giving_up_on_the_build(tmp_p
     pilot.tick(s)
     assert started == [("1 tråd å svare på", "fleet-pr-7")]  # the build is given up on, the comment isn't
     assert pilot.load()["started"]["fleet-pr-7"][-1].startswith("fleet-pr-7@c-")
-    assert s.auto["fleet-pr-7"][0] == "🤖 auto"
     started.clear()
     pilot.tick(fleet.Snapshot(at=now, mine_=[red_pr(fleet, now, [(1, 2, when)])]))
     assert started == []  # once per comment

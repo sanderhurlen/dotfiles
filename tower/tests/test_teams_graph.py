@@ -20,6 +20,7 @@ from tower.tests.conftest import MEG, FalskRunner
 from tower.tests.test_handlinger import App, klar
 
 NÅ = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
+ALLTID = 36500  # kanalen synker mot ekte klokke: vinduet må dekke de faste datoene over
 OLA = "teams:19:u-ola_u-sander@unq.gbl.spaces"
 
 
@@ -98,7 +99,7 @@ async def test_kanal_med_graph_gir_tråder_og_sender_aldri(tmp_path):
     graph = FalskGraph([[chat("19:a@unq")]], {"19:a@unq": [melding("1")]})
     (tmp_path / "teams").mkdir()
     kanal = TeamsKanal(GraphFil(tmp_path / "teams", tmp_path / "outbox"), MEG, TeamsGraph(graph, tmp_path / "teams"),
-                       synk_sekunder=0)
+                       dager=ALLTID, synk_sekunder=0)
     [tråd] = await kanal.hent()
     assert tråd.id == "teams:19:a@unq" and tråd.emne == "Ola Berg" and tråd.siste.fra.adresse == "ola@visense.no"
     assert kanal.lenke(tråd.id) == "https://teams/19:a@unq"
@@ -115,7 +116,7 @@ async def test_historikken_har_nyeste_øverst(tmp_path):
         melding("1", tid="2026-10-22T07:00:00Z", body={"content": "først"}),
         melding("2", tid="2026-10-22T08:00:00Z", body={"content": "sist"})]})
     (tmp_path / "teams").mkdir()
-    kanal = TeamsKanal(GraphFil(tmp_path / "teams", tmp_path / "outbox"), MEG, TeamsGraph(graph, tmp_path / "teams"))
+    kanal = TeamsKanal(GraphFil(tmp_path / "teams", tmp_path / "outbox"), MEG, TeamsGraph(graph, tmp_path / "teams"), dager=ALLTID)
     [tråd] = await kanal.hent()
     tekst = tråd_markup(tråd)
     assert tekst.index("sist") < tekst.index("først")

@@ -2,7 +2,6 @@
 # PR waiting for review, one stuck in Doing, one blocked, one without an owner.
 
 import datetime
-import re
 
 from conftest import item
 
@@ -59,7 +58,9 @@ def test_sprint_team(ado, run):
     assert "Team Logit · Sprint 9" in out and "1/4" in out  # done/total in the sprint
     assert "#1" in out and "Eksport ferdig" in out and "!50" in out
     assert "!51" in out and "Ola · klar" in out  # no blocking policy left: ready, whoever reviews
-    assert "Gammel Doing" in out and re.search(r"Doing [78] d \(> 2\)", out)  # workdays, not days
+    today = datetime.date.today()
+    workdays = sum((today - datetime.timedelta(days=i)).weekday() < 5 for i in range(10))
+    assert "Gammel Doing" in out and f"Doing {workdays} d (> 2)" in out  # workdays, not days
     assert "blokkert av #2" in out
     assert "Ingen tar meg" in out and "Backlog uten eier" not in out
 
