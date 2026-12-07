@@ -634,19 +634,58 @@ def cmd_triage(a):
 PATCH = "application/json-patch+json"
 
 
+def inline_html(s):
+    """One line of markdown → HTML: `code`, **bold**, *italic*, [text](url)."""
+    code = []
+
+    def stash(m):
+        code.append(f"<code>{html.escape(m[1])}</code>")
+        return f"\0{len(code) - 1}\0"
+    t = html.escape(re.sub(r"`([^`]+)`", stash, s), quote=False)
+    t = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', t)
+    t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+    t = re.sub(r"(?<![\w*])\*([^*\s][^*]*?)\*(?![\w*])", r"<i>\1</i>", t)
+    return re.sub(r"\0(\d+)\0", lambda m: code[int(m[1])], t)
+
+
 def body_html(s):
-    """Text (- reads stdin) → the HTML ADO stores. HTML is kept as it is; plain text becomes
-    paragraphs, and a paragraph of "- " lines a list."""
+    """Text (- reads stdin) → the HTML ADO stores. HTML is kept as it is; plain text is read
+    as markdown: paragraphs, "#" headings, "- "/"1. " lists, "---", `code`, **bold**, links."""
     s = sys.stdin.read() if s == "-" else s
     if re.search(r"(?i)<(p|ul|ol|li|br|h\d|pre|code|div|a)\b", s):
         return s
-    out = []
-    for para in re.split(r"\n\s*\n", s.strip()):
-        rows = para.splitlines()
-        if all(r.lstrip().startswith(("- ", "* ")) for r in rows):
-            out.append("<ul>" + "".join(f"<li>{html.escape(r.lstrip()[2:])}</li>" for r in rows) + "</ul>")
+    out, para, items, kind = [], [], [], None
+
+    def flush():
+        nonlocal para, items, kind
+        if para:
+            out.append("<p>" + "<br>".join(inline_html(r) for r in para) + "</p>")
+        if items:
+            out.append(f"<{kind}>" + "".join(f"<li>{inline_html(i)}</li>" for i in items) + f"</{kind}>")
+        para, items, kind = [], [], None
+
+    for row in s.strip().splitlines():
+        r = row.strip()
+        bullet = re.match(r"[-*] (.*)", r)
+        number = re.match(r"\d+[.)] (.*)", r)
+        heading = re.match(r"(#{1,6}) (.*)", r)
+        if not r:
+            flush()
+        elif re.fullmatch(r"-{3,}|\*{3,}", r):
+            flush(); out.append("<hr>")
+        elif heading:
+            flush(); n = min(len(heading[1]) + 1, 6)
+            out.append(f"<h{n}>{inline_html(heading[2])}</h{n}>")
+        elif bullet or number:
+            k = "ul" if bullet else "ol"
+            if para or kind != k:
+                flush()
+            kind = k; items.append((bullet or number)[1])
+        elif items:
+            items[-1] += " " + r
         else:
-            out.append("<p>" + "<br>".join(html.escape(r) for r in rows) + "</p>")
+            para.append(r)
+    flush()
     return "".join(out)
 
 
@@ -881,7 +920,7 @@ GUIDE = """\
 {b}VERDT Å VITE{r}
 
   · Skriving: new, set, comment, og triage etter y. Tags leses og skrives mot itemets rev,
-    så ingen tags forsvinner. Tekst blir HTML (avsnitt, «- » blir liste); HTML går rett inn.
+    så ingen tags forsvinner. Tekst leses som markdown (avsnitt, #, lister, **fet**, `kode`, lenker); HTML går rett inn.
   · triage: rute = ready-for-agent | ready-for-human | needs-info | wayfinder (blir tag
     wayfinder:map, så `wf go <id>` tegner kartet). Skriver tag, prioritet, manglende parent,
     akseptkriterier (i beskrivelsen) og, ved needs-info, spørsmålene som kommentar til den

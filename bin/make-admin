@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+#
+# make-admin [grunn]
+#
+# Global Administrator via PIM i 30 min, i az-tenanten du står i. Grunn er "." om
+# den mangler. Tynt lag over `entra admin`, som logger inn i nettleseren ved behov.
+
+exec "$(dirname "$(realpath "$0")")/entra" admin "${@:-.}"
