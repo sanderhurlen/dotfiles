@@ -1952,10 +1952,20 @@ def by_iteration(items):
     return [x[1:] for x in sorted(out, key=lambda x: x[0])]
 
 
+def to_sprint(w, path):
+    """Put the item and its open child tasks in the iteration, so the tasks don't keep it in the old sprint.
+    How many tasks were moved."""
+    op = [{"op": "add", "path": "/fields/System.IterationPath", "value": path}]
+    patch_item(w, op)
+    kids = [t for t in wf.many(w.it.links(wf.CHILD)) if not t.done and t.iteration != path]
+    for t in kids:
+        A().rest(f"wit/workitems/{t.id}", op, "PATCH", project=t.project, ctype="application/json-patch+json")
+    return f" (+{len(kids)} tasks)" if kids else ""
+
+
 def set_sprint(w):
     name, path = sprint(w.project)
-    patch_item(w, [{"op": "add", "path": "/fields/System.IterationPath", "value": path}])
-    return f"✓ #{w.id} → {name}"
+    return f"✓ #{w.id} → {name}" + to_sprint(w, path)
 
 
 DAY = datetime.timedelta(days=1)
@@ -2013,9 +2023,9 @@ def make_sprint(project, i):
 def move_sprint(w, i):
     if i["new"]:
         make_sprint(w.project, i)
-    patch_item(w, [{"op": "add", "path": "/fields/System.IterationPath", "value": i["path"]}])
+    moved = to_sprint(w, i["path"])
     _iterations.pop(w.project, None)
-    return f"✓ #{w.id} → {i['name']}" + (f" (ny sprint {dates(i)})" if i["new"] else "")
+    return f"✓ #{w.id} → {i['name']}" + moved + (f" (ny sprint {dates(i)})" if i["new"] else "")
 
 
 def sprint_menu(w):
