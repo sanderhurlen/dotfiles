@@ -25,8 +25,12 @@
 #   ops lukk [dato] [--dry]    after the meeting: Utfall stickies without #id become Issues, the
 #                              rest becomes the referat in the epic, and the meeting is closed
 #
+# Each tiltak lives in a weekly iteration under Visense\Operations, «Uke 51 2026 (14.–20. des)»:
+# the week of its due date, created (and given to the Operations team) when it doesn't exist.
+# Moving the due date moves the week. The meeting epic holds the referat, not the tiltak.
+#
 # neste, log and lukk also tidy up: an epic whose meeting is over and whose Issues are all
-# Done is closed.
+# Done is closed, and open tiltak in a week that is over move to this week.
 #
 # Each tema on a referat page holds a Rapport and an Utfall section. A sticky with «#1234»
 # is tiltak 1234 in ADO; lukk skips those, log turns them green when they're done.
@@ -73,6 +77,8 @@ FILE = os.environ.get("OPS_FIGMA_FILE", "zTyL7wC1gjK5DlciwmQmQT")
 BOARD = f"https://www.figma.com/board/{FILE}/Operations"
 PROJECT = "Visense"
 AREA = "Visense\\Operations"
+TEAM = "Operations"
+WEEKS = "Operations"  # iteration folder: Visense\Operations\Uke 51 2026 (14.–20. des), one per week
 ITEM = f"https://dev.azure.com/Hussoppen/{PROJECT}/_workitems/edit/"
 MODEL = os.environ.get("OPS_MODEL", "haiku")
 REFERAT_MODEL = os.environ.get("OPS_REFERAT_MODEL", "sonnet")
@@ -139,6 +145,30 @@ def cadence(d):
     kvartalsvis = the månedlige in mars/juni/sept/des — an assumption, the board doesn't say."""
     last = (d + WEEK).month != d.month
     return "Kvartalsvis" if last and d.month % 3 == 0 else "Månedlig" if last else "Ukentlig"
+
+
+def week_name(d):
+    """d's ISO week as its iteration is named: «Uke 51 2026 (14.–20. des)»,
+    «Uke 53 2026 (28. des–3. jan)». ISO year, so the name and the week agree at new year."""
+    mon = d - datetime.timedelta(days=d.weekday())
+    sun = mon + datetime.timedelta(days=6)
+    y, w, _ = d.isocalendar()
+    mo = lambda x: MONTH_NAMES[x.month - 1][:3]
+    span = f"{mon.day}.–{sun.day}. {mo(sun)}" if mon.month == sun.month else f"{mon.day}. {mo(mon)}–{sun.day}. {mo(sun)}"
+    return f"Uke {w} {y} ({span})"
+
+
+def week_path(d):
+    return f"{PROJECT}\\{WEEKS}\\{week_name(d)}"
+
+
+def week_monday(path):
+    """Iteration path → the Monday of its week, or None when it isn't an Operations week."""
+    m = re.fullmatch(rf"{re.escape(PROJECT)}\\{re.escape(WEEKS)}\\Uke (\d+) (\d{{4}}) .*", path or "")
+    try:
+        return datetime.date.fromisocalendar(int(m.group(2)), int(m.group(1)), 1) if m else None
+    except ValueError:
+        return None
 
 
 def next_meeting(dates, closed=()):
@@ -339,7 +369,7 @@ def api(path, body=None, method=None, ctype="application/json", project=PROJECT)
 
 FIELDS = ["System.Id", "System.Title", "System.State", "System.WorkItemType", "System.AssignedTo",
           "System.Tags", "System.Description", "System.CreatedDate", "System.Parent",
-          "Microsoft.VSTS.Scheduling.DueDate"]
+          "Microsoft.VSTS.Scheduling.DueDate", "System.IterationPath"]
 
 
 def wiql(where):
@@ -413,7 +443,39 @@ def set_state(id, state):
 
 
 def set_due(id, d):
-    patch(id, {"Microsoft.VSTS.Scheduling.DueDate": d.isoformat()})
+    """A new due date moves the tiltak to that date's week too."""
+    patch(id, {"Microsoft.VSTS.Scheduling.DueDate": d.isoformat(), "System.IterationPath": ensure_week(d)})
+
+
+_weeks = set()
+_weeks_lock = threading.Lock()
+
+
+def ensure_week(d):
+    """d's week as an iteration path. A week that doesn't exist yet is created under WEEKS,
+    with its dates, and the Operations team gets it so it shows on the team's boards."""
+    path = week_path(d)
+    with _weeks_lock:
+        if path in _weeks:
+            return path
+        base = f"wit/classificationnodes/Iterations/{urllib.parse.quote(WEEKS)}"
+        try:
+            have = {c["name"] for c in api(base + "?$depth=1").get("children", [])}
+        except RuntimeError as e:
+            if "404" not in str(e):
+                raise
+            api("wit/classificationnodes/Iterations", {"name": WEEKS}, method="POST")
+            have = set()
+        name = week_name(d)
+        if name not in have:
+            mon = d - datetime.timedelta(days=d.weekday())
+            node = api(base, {"name": name, "attributes": {
+                "startDate": f"{mon.isoformat()}T00:00:00Z",
+                "finishDate": f"{(mon + datetime.timedelta(days=6)).isoformat()}T00:00:00Z"}}, method="POST")
+            api("work/teamsettings/iterations", {"id": node["identifier"]}, method="POST",
+                project=f"{PROJECT}/{TEAM}")
+        _weeks.add(path)
+        return path
 
 
 def ensure_epic(d, epics):
@@ -432,8 +494,9 @@ def ensure_epic(d, epics):
     return id
 
 
-def create_issue(c, raw, due, people, epic, kilde):
-    """A tiltak → Issue: tagged, assigned when the eier resolves, due at the next meeting."""
+def create_issue(c, raw, due, people, kilde):
+    """A tiltak → Issue: tagged, assigned when the eier resolves, due at the next meeting and
+    in that date's week. No parent: the meeting epic only holds the referat."""
     email = resolve(c.get("eier", ""), people)
     now = today().isoformat()
     tags = ["operations-mote", f"rapportert:{now}"] + (["Ikke satt"] if not c.get("frist") or c["frist"] == "Ikke satt" else [])
@@ -448,11 +511,10 @@ def create_issue(c, raw, due, people, epic, kilde):
            {"op": "add", "path": "/fields/System.Tags", "value": "; ".join(tags)}]
     if due:
         ops.append({"op": "add", "path": "/fields/Microsoft.VSTS.Scheduling.DueDate", "value": due.isoformat()})
+    ops.append({"op": "add", "path": "/fields/System.IterationPath",
+                "value": ensure_week(max(due or today() + WEEK, today()))})
     if email:
         ops.append({"op": "add", "path": "/fields/System.AssignedTo", "value": email})
-    if epic:
-        ops.append({"op": "add", "path": "/relations/-", "value": {
-            "rel": "System.LinkTypes.Hierarchy-Reverse", "url": f"{A().org}/_apis/wit/workItems/{epic}"}})
     return api("wit/workitems/$Issue", ops, ctype="application/json-patch+json")["id"]
 
 
@@ -475,8 +537,31 @@ def resolve(eier, people):
 
 
 def tidy(dry=False):
-    """Close every epic whose meeting is over and whose Issues are all Done.
+    """Close every epic whose meeting is over and whose Issues are all Done, and move open
+    tiltak out of weeks that are over. Returns what it did (or would do), one line each.
     A meeting that was never written up (stub) and has no Issues is left alone."""
+    return close_epics(dry) + roll(dry)
+
+
+def roll(dry=False):
+    """Open tiltak in a week that is over, or in no Operations week, go to this week, or to
+    their due date's week when that is later. A tiltak keeps its due date: late stays late."""
+    this = today() - datetime.timedelta(days=today().weekday())
+    out = []
+    for f in wiql("[System.WorkItemType] = 'Issue' AND [System.State] <> 'Done' AND [System.State] <> 'Removed'"
+                  " AND [System.Tags] CONTAINS 'operations-mote'"):
+        mon = week_monday(f.get("System.IterationPath"))
+        if mon and mon >= this:
+            continue
+        due = f.get("Microsoft.VSTS.Scheduling.DueDate")
+        to = max(today(), datetime.date.fromisoformat(due[:10]) if due else today())
+        if not dry:
+            patch(f["System.Id"], {"System.IterationPath": ensure_week(to)})
+        out.append(f"{'ville flyttet' if dry else 'flyttet'} #{f['System.Id']} «{f['System.Title'][:50]}» → {week_name(to)}")
+    return out
+
+
+def close_epics(dry=False):
     epics = [f for f in wiql("[System.WorkItemType] = 'Epic' AND [System.State] <> 'Done' AND [System.State] <> 'Removed'")]
     if not epics:
         return []
@@ -494,14 +579,15 @@ def tidy(dry=False):
             continue
         if not dry:
             set_state(f["System.Id"], "Done")
-        closed.append((f["System.Id"], f["System.Title"], len(mine)))
+        n = len(mine)
+        closed.append(f"{'ville lukket' if dry else 'lukket'} epic #{f['System.Id']} «{f['System.Title']}»"
+                      + (f" — alle {n} tiltak Done" if n else " — ingen tiltak"))
     return closed
 
 
-def report_tidy(closed, dry=False):
-    for id, t, n in closed:
-        print(dim(f"rydding: {'ville lukket' if dry else 'lukket'} epic #{id} «{t}»"
-                  + (f" — alle {n} tiltak Done" if n else " — ingen tiltak")))
+def report_tidy(lines, dry=False):
+    for line in lines:
+        print(dim(f"rydding: {line}"))
 
 
 # ── claude ──────────────────────────────────────────────────────────────────
@@ -1194,7 +1280,8 @@ def cmd_worker(a):
             for e in [e for e in inbox() if stage(e) == "ADO"]:
                 try:
                     nxt = ctx.next
-                    id = create_issue(e["c"], e["raw"], nxt, ctx.people, ensure_epic(nxt, ctx.epics),
+                    ensure_epic(nxt, ctx.epics)
+                    id = create_issue(e["c"], e["raw"], nxt, ctx.people,
                                       f"ops add {e['at'][:10]}, {e['c']['omraade']}")
                     update(e["key"], ado=id)
                 except RuntimeError as err:
@@ -1282,7 +1369,8 @@ def watch_pass(state, dry, wait=True):
             say(f"ville laget  {c['tittel'][:64]}  " + dim(f"{c['eier'] or '–'} · {c['frist']} · {ar['name']}"))
             continue
         else:
-            id = create_issue(c, st["text"], nxt, ctx.people, ensure_epic(d, ctx.epics),
+            ensure_epic(d, ctx.epics)
+            id = create_issue(c, st["text"], nxt, ctx.people,
                               f"{epic_title(d)}, {ar['name']} › {s['name']} (sticky)")
             ctx.items.append({"id": id, "title": c["tittel"]})
             text = sticky_text({"c": c, "ado": id})
@@ -1541,7 +1629,7 @@ def cmd_lukk(a):
         hit = same(c["tittel"], known)
         (found.append((st, hit)) if hit else todo.append((ar, s, st, c)))
 
-    print(f"\nNye tiltak → ADO (due {day(nxt)}, under «{epic_title(d)}»):" if todo else "\nIngen nye tiltak i Utfall.")
+    print(f"\nNye tiltak → ADO (due {day(nxt)}, i «{week_name(max(nxt, today()))}»):" if todo else "\nIngen nye tiltak i Utfall.")
     for i, (ar, s, st, c) in enumerate(todo, 1):
         who = resolve(c["eier"], ctx.people)
         print(f"  {i:2}. {c['tittel'][:64]:64} {c['eier'] or '–':14} {dim(who or ('ingen ADO-match' if c['eier'] else ''))}"
@@ -1566,7 +1654,7 @@ def cmd_lukk(a):
         epic = ensure_epic(d, ctx.epics)
         made, retag = [], [{"id": st["id"], "text": f"#{hit['id']} {st['text']}"} for st, hit in found]
         for ar, s, st, c in todo:
-            id = create_issue(c, st["text"], nxt, ctx.people, epic,
+            id = create_issue(c, st["text"], nxt, ctx.people,
                               f"{epic_title(d)}, {ar['name']} › {s['name']}")
             made.append((id, c))
             retag.append({"id": st["id"], "text": f"#{id} {st['text']}"})
