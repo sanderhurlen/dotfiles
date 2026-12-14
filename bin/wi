@@ -746,9 +746,23 @@ def post_comment(id, body):
     A().api(f"wit/workItems/{id}/comments", {"text": body_html(body)}, project=urllib.parse.quote(A().project))
 
 
+def inherited(parent, given):
+    """Area and iteration from the parent, the way the board's "+" fills them in: ops and
+    what to print. Fields already given with -f are left alone."""
+    f = raw_item(parent)["fields"]
+    ops = [field(k, f[k]) for k in ("System.AreaPath", "System.IterationPath")
+           if k not in given and f.get(k)]
+    return ops, ["area/sprint fra parent"] if ops else []
+
+
 def cmd_new(a):
     ops, did = edits(a)
     ops.insert(0, field("System.Title", " ".join(a.title_)))
+    if a.parent:
+        given = {kv.partition("=")[0].strip() for kv in a.field or []}
+        more, said = inherited(a.parent, given)
+        ops += more
+        did += said
     raw = A().api(f"wit/workitems/${urllib.parse.quote(a.type)}", ops, method="POST",
                   project=urllib.parse.quote(A().project), ctype=PATCH)
     if a.comment:
@@ -895,7 +909,8 @@ GUIDE = """\
   wi triage [id]          Claude foreslår rute, prioritet, parent, kriterier og spørsmål;
                           y skriver til ADO · e rediger · r på nytt. Uten id: mine utriagerte
                           -y skriv uten å spørre · --save bare lag forslaget · -m modell
-  wi new "<tittel>" [..]  opprett (Issue, -t Bug/Task); skriver #id og lenke
+  wi new "<tittel>" [..]  opprett (Issue, -t Bug/Task); skriver #id og lenke.
+                          Med -p arves area og sprint fra parent (-f overstyrer)
   wi set <id> [..]        endre: -s state (done = typens ferdig-state) · -a @me|none|e-post
                           · -g tag / -G fjern tag · -p parent (erstatter) · -b blokkert av
                           · -d beskrivelse · -f Felt=verdi · --title · -c kommentar
