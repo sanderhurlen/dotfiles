@@ -4,7 +4,7 @@
 # tiltak. One command per moment of the week:
 #
 #   ops neste [dato] [--dry]   before the meeting: clone the right template as «Referat <dato>»,
-#                              fill its tiltakslogg with the open tiltak, create the meeting epic
+#                              fill its tiltakslogg with the open tiltak
 #   ops add ["<tekst>"]        any time: the line goes in a queue and ops returns at once; a worker
 #                              in the background has Haiku sort it into a tema, makes a tiltak an
 #                              ADO Issue, and puts either kind on the board as a sticky (tiltak in
@@ -23,19 +23,18 @@
 # cell makes the tiltak Done and «u» moves its due date a week (like in log), a state typed
 # there sets it in ADO, and a state changed in ADO is written back to the cell.
 #   ops lukk [dato] [--dry]    after the meeting: Utfall stickies without #id become Issues, the
-#                              rest becomes the referat in the epic, and the meeting is closed
+#                              rest becomes the referat on the wiki, and the meeting is closed
 #
 # Each tiltak lives in a weekly iteration under Visense\Operations, «Uke 51 2026 (14.–20. des)»:
 # the week of its due date, created (and given to the Operations team) when it doesn't exist.
-# Moving the due date moves the week. The meeting epic holds the referat, not the tiltak.
+# Moving the due date moves the week. There are no meeting epics: the referat is a page
+# in the project wiki, Operations-møter/<dato>, and a meeting with a page is closed.
 #
-# neste, log and lukk also tidy up: an epic whose meeting is over and whose Issues are all
-# Done is closed, and open tiltak in a week that is over move to this week.
+# neste, log and lukk also tidy up: open tiltak in a week that is over move to this week.
 #
 # Each tema on a referat page holds a Rapport and an Utfall section. A sticky with «#1234»
 # is tiltak 1234 in ADO; lukk skips those, log turns them green when they're done.
-# The meeting epic «Operations-møte <dato>» is closed for writing once lukk has written its
-# referat (LUKKET marker); add then targets the next meeting, and its stickies wait in the
+# A meeting is closed for writing once lukk has written its wiki page; add then targets the next meeting, and its stickies wait in the
 # queue until `ops neste` has made that page.
 #
 # Reading the board needs a Figma personal access token (file_content:read), in
@@ -97,8 +96,8 @@ MONTH_NAMES = ["januar", "februar", "mars", "april", "mai", "juni", "juli", "aug
                "september", "oktober", "november", "desember"]
 DAYS = ["man", "tir", "ons", "tor", "fre", "lør", "søn"]
 PAGE_MONTHS = ["jan", "feb", "mars", "apr", "mai", "juni", "juli", "aug", "sept", "okt", "nov", "des"]
-STUB = "Opprettet av ops før møtet"  # epic description: the meeting hasn't been written up yet
-LUKKET = "Lukket av ops"               # epic description: lukk has run; any non-stub epic counts as closed
+WIKI = "VisSense.wiki"
+REFERATER = "/Operations-møter"  # one wiki page per meeting: /Operations-møter/2026-12-11
 WEEK = datetime.timedelta(days=7)
 
 
@@ -136,7 +135,7 @@ def long_day(d):
     return f"{d.day}. {MONTH_NAMES[d.month - 1]} {d.year}"
 
 
-def epic_title(d):
+def meeting_title(d):
     return f"Operations-møte {long_day(d)}"
 
 
@@ -382,18 +381,13 @@ def wiql(where):
 
 
 def load_ado():
-    """Open Operations Issues, and every meeting epic."""
-    raw = wiql("(([System.WorkItemType] = 'Issue' AND [System.State] <> 'Done' AND [System.State] <> 'Removed')"
-               " OR [System.WorkItemType] = 'Epic')")
+    """Open Operations Issues."""
+    raw = wiql("[System.WorkItemType] = 'Issue' AND [System.State] <> 'Done' AND [System.State] <> 'Removed'")
     if not members:
         members.update(load_members())
-    items, epics = [], []
+    items = []
     for f in raw:
         desc = f.get("System.Description") or ""
-        if f["System.WorkItemType"] == "Epic":
-            epics.append({"id": f["System.Id"], "title": f["System.Title"], "state": f["System.State"],
-                          "date": meeting_date(f["System.Title"]), "stub": STUB in desc, "lukket": LUKKET in desc or STUB not in desc})
-            continue
         if f.get("System.AssignedTo", {}).get("uniqueName"):  # people who aren't team members still get tiltak
             members.setdefault(f["System.AssignedTo"]["displayName"], f["System.AssignedTo"]["uniqueName"])
         eier = re.search(r"Eier:\s*(?:</b>)?\s*([^<]+)", desc)
@@ -408,7 +402,7 @@ def load_ado():
             "created": datetime.date.fromisoformat(f["System.CreatedDate"][:10]),
             "parent": f.get("System.Parent"),
         })
-    return items, epics
+    return items
 
 
 members = {}  # ADO display name → uniqueName, filled by load_ado
@@ -478,25 +472,47 @@ def ensure_week(d):
         return path
 
 
-def ensure_epic(d, epics):
-    """The meeting's epic, created as a stub when the meeting hasn't been written up yet."""
-    t = epic_title(d)
-    hit = next((x for x in epics if x["title"] == t), None)
-    if hit:
-        return hit["id"]
-    id = api("wit/workitems/$Epic", [
-        {"op": "add", "path": "/fields/System.Title", "value": t},
-        {"op": "add", "path": "/fields/System.AreaPath", "value": AREA},
-        {"op": "add", "path": "/fields/System.Description",
-         "value": f"{STUB} {today().isoformat()}. Referatet skrives hit av `ops lukk` etter møtet."}],
-        ctype="application/json-patch+json")["id"]
-    epics.append({"id": id, "title": t, "state": "To Do", "date": d, "stub": True, "lukket": False})
-    return id
+def wiki(path, body=None, method=None):
+    q = urllib.parse.quote(path)
+    return api(f"wiki/wikis/{WIKI}/pages?path={q}" + ("&recursionLevel=oneLevel" if method is None and body is None else ""),
+               body, method)
+
+
+def held():
+    """Meetings with a referat page in the wiki: those are closed."""
+    try:
+        pages = wiki(REFERATER).get("subPages", [])
+    except RuntimeError as e:
+        if "404" in str(e) or "could not be found" in str(e):
+            return set()
+        raise
+    out = set()
+    for p in pages:
+        try:
+            out.add(datetime.date.fromisoformat(p["path"].rsplit("/", 1)[1][:10]))
+        except ValueError:
+            pass
+    return out
+
+
+def write_referat(d, content, again=False):
+    """The meeting's wiki page, Operations-møter/<dato>; again replaces it. Returns its URL."""
+    try:
+        wiki(REFERATER)
+    except RuntimeError:
+        wiki(REFERATER, {"content": "Referater fra Operations-møtet, én side per møte. Skrives av `ops lukk`."}, "PUT")
+    path = f"{REFERATER}/{d.isoformat()}"
+    if again:
+        try:
+            wiki(path, method="DELETE")
+        except RuntimeError:
+            pass
+    return wiki(path, {"content": content}, "PUT").get("remoteUrl", "")
 
 
 def create_issue(c, raw, due, people, kilde):
     """A tiltak → Issue: tagged, assigned when the eier resolves, due at the next meeting and
-    in that date's week. No parent: the meeting epic only holds the referat."""
+    in that date's week."""
     email = resolve(c.get("eier", ""), people)
     now = today().isoformat()
     tags = ["operations-mote", f"rapportert:{now}"] + (["Ikke satt"] if not c.get("frist") or c["frist"] == "Ikke satt" else [])
@@ -537,10 +553,8 @@ def resolve(eier, people):
 
 
 def tidy(dry=False):
-    """Close every epic whose meeting is over and whose Issues are all Done, and move open
-    tiltak out of weeks that are over. Returns what it did (or would do), one line each.
-    A meeting that was never written up (stub) and has no Issues is left alone."""
-    return close_epics(dry) + roll(dry)
+    """Move open tiltak out of weeks that are over. Returns what it did (or would do), one line each."""
+    return roll(dry)
 
 
 def roll(dry=False):
@@ -560,29 +574,6 @@ def roll(dry=False):
         out.append(f"{'ville flyttet' if dry else 'flyttet'} #{f['System.Id']} «{f['System.Title'][:50]}» → {week_name(to)}")
     return out
 
-
-def close_epics(dry=False):
-    epics = [f for f in wiql("[System.WorkItemType] = 'Epic' AND [System.State] <> 'Done' AND [System.State] <> 'Removed'")]
-    if not epics:
-        return []
-    ids = ", ".join(str(f["System.Id"]) for f in epics)
-    kids = wiql(f"[System.WorkItemType] = 'Issue' AND [System.Parent] IN ({ids}) AND [System.State] <> 'Removed'")
-    closed = []
-    for f in epics:
-        d = meeting_date(f["System.Title"])
-        if not d or d >= today():
-            continue
-        mine = [k for k in kids if k.get("System.Parent") == f["System.Id"]]
-        if any(k["System.State"] != "Done" for k in mine):
-            continue
-        if not mine and STUB in (f.get("System.Description") or ""):
-            continue
-        if not dry:
-            set_state(f["System.Id"], "Done")
-        n = len(mine)
-        closed.append(f"{'ville lukket' if dry else 'lukket'} epic #{f['System.Id']} «{f['System.Title']}»"
-                      + (f" — alle {n} tiltak Done" if n else " — ingen tiltak"))
-    return closed
 
 
 def report_tidy(lines, dry=False):
@@ -689,7 +680,7 @@ For hver sticky, med samme id:
   Gjett aldri.
 - frist: eksplisitt frist i teksten («innen 16. sept», «om 2 uker», «snarest»), ellers "Ikke satt"."""
 
-REFERAT = """Du skriver møtereferatet for Visense sitt Operations-møte, som HTML til beskrivelsen av møtets epic
+REFERAT = """Du skriver møtereferatet for Visense sitt Operations-møte, som HTML til møtets side i wikien
 i Azure DevOps (<h3>, <ul>/<li>, <b> og <br> fungerer).
 
 Start med <b>Operations-møte <dato></b><br>, så Kilde (FigJam-siden) og Neste møte, hver med <br>.
@@ -1079,10 +1070,10 @@ def write_status(page_id, states):
 
 
 class Ctx:
-    """Board pages, ADO tiltak and epics, and which meeting is next."""
+    """Board pages, ADO tiltak, the meetings with a referat, and which meeting is next."""
 
     def __init__(self, need_board=True):
-        self.items, self.epics = load_ado()
+        self.items, self.closed = load_ado(), held()
         self.version, self.pages, self.board, self.board_err, self.people = None, [], None, "", {}
         try:
             f = figma(f"files/{FILE}?depth=1")
@@ -1093,8 +1084,7 @@ class Ctx:
         except RuntimeError as e:
             self.board_err = str(e)
         self.referat = [(i, n, meeting_date(n)) for i, n in self.pages if n.lower().startswith("referat")]
-        self.closed = {e["date"] for e in self.epics if e["lukket"] and e["date"]}
-        self.next = next_meeting([r[2] for r in self.referat] + [e["date"] for e in self.epics], self.closed)
+        self.next = next_meeting([r[2] for r in self.referat] + list(self.closed), self.closed)
         if need_board and self.next:
             self.board = self.board_for(self.next)
 
@@ -1110,9 +1100,6 @@ class Ctx:
         except RuntimeError as e:
             self.board_err = str(e)
             return None
-
-    def epic(self, d):
-        return next((e for e in self.epics if e["date"] == d), None)
 
 
 # ── add ─────────────────────────────────────────────────────────────────────
@@ -1280,7 +1267,6 @@ def cmd_worker(a):
             for e in [e for e in inbox() if stage(e) == "ADO"]:
                 try:
                     nxt = ctx.next
-                    ensure_epic(nxt, ctx.epics)
                     id = create_issue(e["c"], e["raw"], nxt, ctx.people,
                                       f"ops add {e['at'][:10]}, {e['c']['omraade']}")
                     update(e["key"], ado=id)
@@ -1357,7 +1343,7 @@ def watch_pass(state, dry, wait=True):
         except RuntimeError as e:
             say(red(f"merke: {e}"))
     nxt = d if d > today() else next_meeting(
-        [r[2] for r in ctx.referat] + [e["date"] for e in ctx.epics] + [d + WEEK], ctx.closed | {d})
+        [r[2] for r in ctx.referat] + list(ctx.closed) + [d + WEEK], ctx.closed | {d})
     for ar, s, st in ready:
         c = classify(st["text"], ctx, "tiltak")
         c["omraade"] = ar["name"]
@@ -1369,9 +1355,8 @@ def watch_pass(state, dry, wait=True):
             say(f"ville laget  {c['tittel'][:64]}  " + dim(f"{c['eier'] or '–'} · {c['frist']} · {ar['name']}"))
             continue
         else:
-            ensure_epic(d, ctx.epics)
             id = create_issue(c, st["text"], nxt, ctx.people,
-                              f"{epic_title(d)}, {ar['name']} › {s['name']} (sticky)")
+                              f"{meeting_title(d)}, {ar['name']} › {s['name']} (sticky)")
             ctx.items.append({"id": id, "title": c["tittel"]})
             text = sticky_text({"c": c, "ado": id})
             say(green(f"#{id}") + f"  {c['tittel']}  " + dim(f"{c['eier'] or 'uten eier'} · {ar['name']}"))
@@ -1512,8 +1497,7 @@ def cmd_neste(a):
         warn.append("kvartalsregelen (siste fredag i mars/juni/sept/des) er antatt, står ikke på STARTSIDE")
     name = f"Referat {d.day}. {PAGE_MONTHS[d.month - 1]}"
     if newest[2] and newest[2] < d:
-        ep = ctx.epic(newest[2])
-        if not ep or not ep["lukket"]:
+        if newest[2] not in ctx.closed:
             warn.append(f"«{newest[1]}» er ikke lukket — tiltakene derfra mangler i ADO; kjør `ops lukk {newest[2].day}."
                         f" {PAGE_MONTHS[newest[2].month - 1]}` først")
     queued = [e for e in inbox() if stage(e) == "board"]
@@ -1522,7 +1506,6 @@ def cmd_neste(a):
     print(f"Ny side:    «{name}», fra malen «{tpl[1]}»")
     print(f"Tiltakslogg: {len(ctx.items)} åpne tiltak"
           + (f" ({sum(t['state'] == 'To Do' for t in ctx.items)} To Do, {sum(t['state'] == 'Doing' for t in ctx.items)} Doing)" if ctx.items else ""))
-    print(f"Epic:       «{epic_title(d)}»" + (" (finnes)" if ctx.epic(d) else " (ny)"))
     if queued:
         print(f"Kø:         {len(queued)} sticky(er) skrives til siden")
     for w in warn:
@@ -1535,7 +1518,6 @@ def cmd_neste(a):
         return
 
     try:
-        ensure_epic(d, ctx.epics)
         print(dim("… kloner malen via Figma-MCP"), file=sys.stderr)
         r = use_figma(CLONE_PAGE_JS % (json.dumps(tpl[0]), json.dumps(name)), {
             "type": "object", "required": ["page", "last"],
@@ -1602,10 +1584,8 @@ def cmd_lukk(a):
     board = ctx.board_for(d)
     if not board:
         die(ctx.board_err or f"kunne ikke lese siden for {day(d)}")
-    nxt = next_meeting([r[2] for r in ctx.referat] + [e["date"] for e in ctx.epics] + [d + WEEK], ctx.closed | {d})
-    ep = ctx.epic(d)
-    known = ctx.items + ([{"id": f["System.Id"], "title": f["System.Title"]} for f in
-                          wiql(f"[System.WorkItemType] = 'Issue' AND [System.Parent] = {ep['id']}")] if ep else [])
+    nxt = next_meeting([r[2] for r in ctx.referat] + list(ctx.closed) + [d + WEEK], ctx.closed | {d})
+    known = ctx.items  # every open tiltak; a sticky that already became one carries its #id
 
     new = [(ar, s, st) for ar, s, st in board.stickies() if s["name"] and COMMIT.search(s["name"]) and not TAGGED.search(st["text"])]
     tagged = [(ar, s, st) for ar, s, st in board.stickies() if TAGGED.search(st["text"])]
@@ -1640,7 +1620,7 @@ def cmd_lukk(a):
         print(dim(f"  + {len(tagged)} sticky(er) som allerede er tiltak: "
                   + ", ".join("#" + TAGGED.search(st["text"]).group(1) for _, _, st in tagged)))
     notes = sum(1 for _, s, _ in board.stickies() if not (s["name"] and COMMIT.search(s["name"])))
-    print(f"Referat: {notes} notater fra {len(board.areas)} temaer → beskrivelsen til «{epic_title(d)}»")
+    print(f"Referat: {notes} notater fra {len(board.areas)} temaer → wikien, {REFERATER[1:]}/{d.isoformat()}")
     if a.dry:
         closed = tidy(dry=True)
         report_tidy(closed, True)
@@ -1651,11 +1631,10 @@ def cmd_lukk(a):
         return
 
     try:
-        epic = ensure_epic(d, ctx.epics)
         made, retag = [], [{"id": st["id"], "text": f"#{hit['id']} {st['text']}"} for st, hit in found]
         for ar, s, st, c in todo:
             id = create_issue(c, st["text"], nxt, ctx.people,
-                              f"{epic_title(d)}, {ar['name']} › {s['name']}")
+                              f"{meeting_title(d)}, {ar['name']} › {s['name']}")
             made.append((id, c))
             retag.append({"id": st["id"], "text": f"#{id} {st['text']}"})
             print(green(f"  #{id}") + f"  {c['tittel']}")
@@ -1665,12 +1644,12 @@ def cmd_lukk(a):
         stickies = [{"tema": ar["name"], "seksjon": s["name"] or "–", "tekst": st["text"]} for ar, s, st in board.stickies()]
         print(dim(f"… {REFERAT_MODEL} skriver referatet"), file=sys.stderr)
         ref = claude(REFERAT, "\n".join([
-            f"Møte: {epic_title(d)}. FigJam-side: «{board.page}» ({board.url()}). Neste møte: {nxt.isoformat()}.",
+            f"Møte: {meeting_title(d)}. FigJam-side: «{board.page}» ({board.url()}). Neste møte: {nxt.isoformat()}.",
             "", "Stickies:", json.dumps(stickies, ensure_ascii=False, indent=1),
             "", "Tiltak:", *tiltak]), {"type": "object", "required": ["html"], "properties": {"html": {"type": "string"}}},
             model=REFERAT_MODEL)["html"]
-        patch(epic, {"System.Description": ref + f"<br><br><i>{LUKKET} {today().isoformat()}.</i>"})
-        print(f"Referat skrevet til epic #{epic}  {ITEM}{epic}")
+        url = write_referat(d, ref + f"<br><br><i>Skrevet av ops lukk {today().isoformat()}.</i>", again=a.igjen)
+        print(f"Referat skrevet til wikien  {url}")
         if retag:
             print(dim("… merker stickies med #id"), file=sys.stderr)
             use_figma(RETAG_JS % (json.dumps(retag, ensure_ascii=False), json.dumps(board.page_id)),
@@ -1846,7 +1825,7 @@ def log_tui(scr, ctx, done):
         elif ch == "r":
             def fn():
                 nonlocal items
-                fresh, _ = load_ado()
+                fresh = load_ado()
                 keep = [t for t in items if t["state"] == "Done"]
                 items = sorted(fresh + [t for t in keep if t["id"] not in {f["id"] for f in fresh}], key=sort_key)
                 return "oppdatert"
@@ -1868,7 +1847,7 @@ def main():
     ko.add_argument("-n", "--antall", type=int, default=10, help="ferdige innspill som vises (10)")
     lg = sub.add_parser("log", help="åpne tiltak etter frist: x løst, u +1 uke")
     lg.add_argument("--ingen-board", action="store_true", help="ikke oppdater tiltaksloggen på boardet etterpå")
-    lu = sub.add_parser("lukk", help="etter møtet: Utfall → ADO, referat → epic, møtet lukkes")
+    lu = sub.add_parser("lukk", help="etter møtet: Utfall → ADO, referat → wiki, møtet lukkes")
     lu.add_argument("dato", nargs="?", help="møtedato (utelat for siste møte som ikke er lukket)")
     lu.add_argument("--dry", action="store_true", help="vis planen, skriv ingenting")
     lu.add_argument("--igjen", action="store_true", help="lukk et møte som allerede er lukket på nytt")

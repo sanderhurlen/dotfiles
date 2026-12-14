@@ -209,7 +209,7 @@ _bins_ops() {
     'add:nytt innspill i kø (uten tekst\: skriv mange etter hverandre)'
     'kø:innspillene og hvor langt de har kommet'
     'log:åpne tiltak etter frist\: x løst, u +1 uke'
-    'lukk:etter møtet\: Utfall → ADO, referat → epic, møtet lukkes'
+    'lukk:etter møtet\: Utfall → ADO, referat → wiki, møtet lukkes'
     'watch:under møtet\: nye Utfall-stickies → ADO-issues, Status i tiltaksloggen ↔ ADO'
     'o:under møtet\: nye Utfall-stickies → ADO-issues, Status i tiltaksloggen ↔ ADO'
     'åpne:under møtet\: nye Utfall-stickies → ADO-issues, Status i tiltaksloggen ↔ ADO'
