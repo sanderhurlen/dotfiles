@@ -7,6 +7,7 @@ brew "nmap"
 brew "pnpm"
 brew "python"
 brew "starship"
+brew "terminal-notifier"  # fleet: a click on a notification opens the agent
 brew "tldr"
 brew "tree"
 brew "uv"

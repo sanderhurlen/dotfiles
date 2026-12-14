@@ -1,0 +1,90 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "hysj",
+  "title": "Hysj",
+  "description": "Styr Hysj fra Raycast: møteopptak, diktering, cue-prompter, filtranskribering og ordliste – alt lokalt med NB-Whisper.",
+  "icon": "icon.png",
+  "author": "sanderhurlen",
+  "license": "MIT",
+  "commands": [
+    {
+      "name": "record",
+      "title": "Start opptak",
+      "description": "Starter møteopptak (mikrofon + systemlyd)",
+      "mode": "no-view"
+    },
+    {
+      "name": "stop",
+      "title": "Stopp opptak",
+      "description": "Stopper opptaket og starter transkribering",
+      "mode": "no-view"
+    },
+    {
+      "name": "toggle",
+      "title": "Start/stopp opptak",
+      "description": "Veksler møteopptak",
+      "mode": "no-view"
+    },
+    {
+      "name": "dictate",
+      "title": "Start/stopp diktering",
+      "description": "Håndfri diktering: teksten settes inn i appen som er foran når du stopper",
+      "mode": "no-view"
+    },
+    {
+      "name": "prompter",
+      "title": "Åpne cue-prompter",
+      "description": "Åpner prompteren som følger stemmen din",
+      "mode": "no-view"
+    },
+    {
+      "name": "transcribe-file",
+      "title": "Transkriber valgt fil",
+      "description": "Transkriberer lyd- eller videofilene som er valgt i Finder",
+      "mode": "no-view"
+    },
+    {
+      "name": "add-word",
+      "title": "Legg til i ordliste",
+      "description": "Legger et navn eller fagord til Hysj sin ordliste",
+      "mode": "no-view",
+      "arguments": [
+        {
+          "name": "word",
+          "placeholder": "Ord eller navn",
+          "type": "text",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "recordings",
+      "title": "Siste opptak",
+      "description": "Viser opptak og transkripsjoner med status",
+      "mode": "view"
+    },
+    {
+      "name": "settings",
+      "title": "Innstillinger",
+      "description": "Åpner innstillingene i Hysj",
+      "mode": "no-view"
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "2.9.0",
+    "@raycast/utils": "2.3.3"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.17",
+    "@types/react": "19.0.10",
+    "typescript": "~5.9.3"
+  },
+  "scripts": {
+    "build": "ray build",
+    "dev": "ray develop",
+    "lint": "ray lint"
+  },
+  "categories": [
+    "Productivity"
+  ]
+}

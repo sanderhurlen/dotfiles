@@ -232,7 +232,7 @@ def test_fleet_rereview_after_a_push(tmp_path, monkeypatch):
     auto = fleet.Auto(r, why)
     monkeypatch.setattr(fleet.Auto, "clone", lambda self: "/repo")
     assert fleet.agent_name(auto) == "fleet-pr-41-rereview"
-    assert "git diff old123..origin/feat/eksport" in auto.prompt
+    assert auto.prompt.startswith("/rereview-pr 41 ") and "sist old123 → nå new456" in auto.prompt
 
 
 def stalled_pilot(fleet, tmp_path, monkeypatch, state):
@@ -365,3 +365,95 @@ def test_fleet_old_counts_from_when_i_was_last_assigned(tmp_path, monkeypatch):
     assert fleet.overdue([1, 2, 3]) == []
     fleet.overdue([2])
     assert set(fleet._since) == {2}  # left me: forgotten, so a later assignment is read fresh
+
+
+def test_fleet_event_hook_and_events(tmp_path):
+    """fleet/event.sh writes one line per hook event; Events reads only what's new, only whole lines."""
+    import json
+    import os
+    import subprocess
+    from ado import load
+    fleet = load("fleet")
+    sh = os.path.join(os.path.dirname(fleet.EVENT_SH), "event.sh")
+    hook = lambda payload: subprocess.run([sh, str(tmp_path)], input=json.dumps(payload), text=True, check=True)
+    log = tmp_path / "events.jsonl"
+    hook({"session_id": "old", "hook_event_name": "SessionStart", "source": "startup"})
+    ev = fleet.Events(str(log))
+    assert ev.poll() == [] and "old" in ev.hooked  # what was there at start is history
+    hook({"session_id": "s1", "hook_event_name": "Notification", "message": "Claude needs your permission",
+          "notification_type": "permission_prompt"})
+    hook({"session_id": "s1", "hook_event_name": "Stop", "last_assistant_message": "Bygget er grønt.\nPushet."})
+    with open(log, "a") as f:
+        f.write('{"t": 1, "sid": "s2", "ev": "St')  # a hook still writing
+    new = ev.poll()
+    assert [(e["sid"], e["ev"], e["kind"]) for e in new] == [("s1", "Notification", "permission_prompt"), ("s1", "Stop", None)]
+    assert fleet.event_note(new[0]) == ("trenger deg", "Claude needs your permission")
+    assert fleet.event_note(new[1]) == ("er ferdig med runden", "Bygget er grønt. Pushet.")
+    with open(log, "a") as f:
+        f.write('op"}\n')
+    assert [e["sid"] for e in ev.poll()] == ["s2"]
+    assert ev.last["s1"]["ev"] == "Stop" and {"old", "s1", "s2"} <= ev.hooked
+    assert fleet.event_note({"sid": "x", "ev": "Notification", "kind": "idle_prompt"}) is None
+
+
+def test_fleet_starts_agents_with_the_event_hooks(monkeypatch):
+    import json
+    from ado import load
+    fleet = load("fleet")
+    hooks = json.loads(fleet.hook_settings())["hooks"]
+    assert set(hooks) == {"SessionStart", "Notification", "Stop", "SessionEnd"}
+    assert hooks["Stop"][0]["hooks"][0]["command"].startswith(fleet.EVENT_SH)
+    raw = [{"name": "fleet-pr-7012-fix", "sessionId": "a", "startedAt": 1},
+           {"name": "fleet-pr-7012-fix", "sessionId": "b", "startedAt": 2},
+           {"name": "annen", "sessionId": "c", "startedAt": 3}]
+    assert fleet.sids(raw) == ({"a": "fleet-pr-7012-fix", "b": "fleet-pr-7012-fix"}, {"fleet-pr-7012-fix": "b"})
+    assert fleet.short_ids([dict(r, id=r["sessionId"].upper()) for r in raw]) == {"fleet-pr-7012-fix": "B"}
+
+
+def test_fleet_worktree_include_lists_env_files_and_keeps_them_out_of_git(tmp_path):
+    """Claude copies the .env* files .worktreeinclude names into its worktrees; fleet writes them there."""
+    import subprocess
+    from ado import load
+    fleet = load("fleet")
+    repo = tmp_path / "repo"
+    (repo / "api").mkdir(parents=True)
+    (repo / "node_modules").mkdir()
+    for f in (".env", "api/.env.local", "node_modules/.env"):
+        (repo / f).write_text("X=1\n")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    assert fleet.worktree_include(str(repo)) == " · .worktreeinclude +2"
+    lines = (repo / ".worktreeinclude").read_text().splitlines()
+    assert lines[1:] == ["/.env", "/api/.env.local"]  # not node_modules
+    assert "/.worktreeinclude" in (repo / ".git/info/exclude").read_text()
+    assert fleet.worktree_include(str(repo)) == ""  # nothing new: left as it is
+    assert (repo / ".git/info/exclude").read_text().count("/.worktreeinclude") == 1
+
+
+def test_fleet_fix_prompts_go_through_the_fix_pr_skill(monkeypatch):
+    from ado import load
+    fleet = load("fleet")
+    m = fleet.Mine.__new__(fleet.Mine)
+    m.id, m.url, m.source, m.target, m.key, m.role = 7012, "https://x/pr/7012", "feat/a", "main", "fleet-pr-7012", "fix"
+    m.title = "Eksport"
+    m.waiting = [(812, 1, None), (814, 2, None)]
+    monkeypatch.setattr(fleet.Mine, "todo", property(lambda self: ["merge-konflikter"]))
+    assert m.prompt == "/fix-pr 7012 https://x/pr/7012 feat/a → main — merge-konflikter. svar: direkte"
+    auto = fleet.Auto(m, f"merge-konflikter; 2 tråder {fleet.COMMENTS}")
+    assert auto.prompt.endswith("svar: utkast (tråder 812, 814)") and auto.prompt.startswith("/fix-pr 7012 ")
+    assert fleet.Auto(m, "merge-konflikter").prompt.endswith("svar: ingen")
+
+
+def test_fleet_notification_opens_the_agent_with_terminal_notifier(tmp_path, monkeypatch):
+    import os
+    from ado import load
+    fleet = load("fleet")
+    log = tmp_path / "args"
+    tn = tmp_path / "terminal-notifier"
+    tn.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {log}\n")
+    tn.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    fleet.notify_one("fleet-pr-7012-fix trenger deg", "!7012 Eksport", "ab12cd")
+    args = log.read_text().splitlines()
+    assert args[args.index("-execute") + 1] == f"{fleet.ATTACH_SH} ab12cd"
+    assert args[args.index("-group") + 1] == "fleet-ab12cd"
+    assert os.access(fleet.ATTACH_SH, os.X_OK)

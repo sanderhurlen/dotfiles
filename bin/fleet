@@ -27,6 +27,11 @@
 # What the list shows is written to ~/.cache/fleet/screen.txt and state.json every
 # 15 s, so a Claude session can read it.
 #
+# The agents fleet starts report through hooks (fleet/event.sh → ~/.cache/fleet/events.jsonl): when one
+# needs me or ends its turn, fleet notifies at once, with what the agent said, and refreshes so a freed
+# autopilot slot is used now. Agents without the hooks (started elsewhere, or FLEET_HOOKS=0) are
+# noticed at the next refresh as before.
+#
 # Agents run in the local clone of the item's/PR's repo (found under FLEET_ROOTS,
 # default ~/visense), else in the first root. Named for what they work on and their role:
 # fleet-wi-<id>-<role> / fleet-pr-<id>-<role> (fleet-pr-7012-fix, fleet-pr-6966-review), so every
@@ -73,6 +78,10 @@ HOME = ROOTS[0]
 WI = os.path.join(os.path.dirname(os.path.realpath(__file__)), "wi")
 PROJECTS = os.path.expanduser("~/.claude/projects")  # <cwd, non-alphanumerics as -> / <sessionId>.jsonl
 AGENTS = f"claude agents --cwd {shlex.quote(HOME)} {SKIP}"  # only sessions started under the first root
+EVENTS = os.path.join(OUT, "events.jsonl")  # what the agents' hooks report (fleet/event.sh), newest last
+EVENT_SH = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "fleet", "event.sh")
+ATTACH_SH = os.path.join(os.path.dirname(EVENT_SH), "attach.sh")  # a notification's click: the agent in a terminal
+HOOKED = os.environ.get("FLEET_HOOKS", "1") != "0"  # FLEET_HOOKS=0: start agents without the event hooks
 
 
 def die(msg):
@@ -460,12 +469,9 @@ class Mine:
 
     @property
     def prompt(self):
+        """My own start of a fix: /fix-pr (claude/skills/fix-pr) answering in the threads itself."""
         todo = "; ".join(self.todo) or "ingenting åpenbart blokkerer — sjekk bygg og kommentarer likevel"
-        return (f"Min PR !{self.id} i {self.repo} ({self.url}): {todo}. Jobb på kildebranchen {self.source} "
-                f"(`git fetch origin && git switch {self.source}` om du ikke står på den). Løs konflikter mot "
-                f"{self.target}, få bygget grønt, og ta tak i aktive review-kommentarer: fiks, svar i tråden og "
-                f"sett den til resolved — er du uenig, svar med begrunnelse og la den stå. Push til "
-                f"{self.source}. Ikke complete PR-en.")
+        return f"/fix-pr {self.id} {self.url} {self.source} → {self.target} — {todo}. svar: direkte"
 
 
 def detail(m):
@@ -645,6 +651,104 @@ def stop(o):
     return f"■ stoppet {o.name} ({o.sid})"
 
 
+def short_ids(raw):
+    """{agent name: the short id `claude attach` takes, of its newest session} for fleet's sessions."""
+    out = {}
+    for a in sorted(raw, key=lambda a: a.get("startedAt", 0)):
+        if (a.get("name") or "").startswith("fleet-") and a.get("id"):
+            out[canon(a["name"])] = a["id"]
+    return out
+
+
+def sids(raw):
+    """({session id: agent name with its role}, {agent name: its newest session id}) for fleet's sessions."""
+    by_sid, newest = {}, {}
+    for a in sorted(raw, key=lambda a: a.get("startedAt", 0)):
+        n, sid = a.get("name") or "", a.get("sessionId")
+        if n.startswith("fleet-") and sid:
+            by_sid[sid] = canon(n)
+            newest[canon(n)] = sid
+    return by_sid, newest
+
+
+# ── agent events (hooks) ────────────────────────────────────────────────────
+
+NEEDS = ("permission_prompt", "agent_needs_input", "elicitation_dialog", "elicitation_url_dialog")  # Notification kinds that wait on me
+
+
+def hook_settings():
+    """--settings for the agents fleet starts: fleet/event.sh on the events that say what an agent is
+    doing, so fleet hears it when it happens instead of at the next refresh. Comes in addition to the
+    hooks in ~/.claude/settings.json."""
+    hook = [{"hooks": [{"type": "command", "command": f"{shlex.quote(EVENT_SH)} {shlex.quote(OUT)}", "timeout": 5}]}]
+    return json.dumps({"hooks": {ev: hook for ev in ("SessionStart", "Notification", "Stop", "SessionEnd")}})
+
+
+class Events:
+    """events.jsonl as it grows. hooked: the sessions that report through hooks (their notifications
+    come from here, not from comparing snapshots); last: {session id: its newest event}.
+    Over LIMIT bytes at start the file is moved to events.jsonl.1, which is read too."""
+    LIMIT = 1 << 20
+
+    def __init__(self, path=EVENTS):
+        self.path, self.pos, self.ino = path, 0, None
+        self.hooked, self.last = set(), {}
+        try:
+            if os.path.getsize(path) > self.LIMIT:
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
+        try:
+            with open(path + ".1", "rb") as f:
+                self._parse(f.read())
+        except OSError:
+            pass
+        self.poll()  # what's there already is history: noted, not news
+
+    def _parse(self, data):
+        out = []
+        for line in data.splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(e, dict) and e.get("sid") and e.get("ev"):
+                self.hooked.add(e["sid"])
+                self.last[e["sid"]] = e
+                out.append(e)
+        return out
+
+    def poll(self):
+        """The events written since the last poll, oldest first. A line still being written waits."""
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return []
+        if st.st_ino != self.ino or st.st_size < self.pos:  # moved aside (another fleet) or new: from the start
+            self.ino, self.pos = st.st_ino, 0
+        if st.st_size == self.pos:
+            return []
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self.pos)
+                data = f.read(st.st_size - self.pos)
+        except OSError:
+            return []
+        end = data.rfind(b"\n") + 1
+        self.pos += end
+        return self._parse(data[:end])
+
+
+def event_note(e):
+    """(what, text) for a notification about a hook event, or None when it isn't news for me."""
+    msg = " ".join((e.get("msg") or "").split())
+    if e["ev"] == "Notification" and e.get("kind") in NEEDS:
+        return "trenger deg", msg
+    if e["ev"] == "Stop":
+        return "er ferdig med runden", msg[:200]
+    return None
+
+
 class Proposal:
     """A pipeline warning `wp upkeep` found and proposes an Issue, Tasks and agents for (wp.proposals())."""
     def __init__(self, k, p):
@@ -664,6 +768,9 @@ class Snapshot:
         self.mine = list(mine_)  # Mine
         self.groups = []  # Group: review PRs that share a work item
         self.quiet = {}  # {agent name: seconds since its transcript changed}
+        self.sids, self.newest = {}, {}  # see sids()
+        self.ids = {}  # {agent name: short id}, see short_ids()
+        self.events = {}  # {agent name: newest hook event of its newest session}, set by the TUI
         self.orphans = []  # Orphan
         self.cleanup = []  # Cleanup: worktrees of Done items fleet couldn't safely remove
         self.cleaned = []  # result lines of what this refresh removed
@@ -685,6 +792,8 @@ def snapshot(everyone, clean=False):
         s.groups = groups(s.prs)
         groups(s.mine, Bundle)
         s.quiet = quiet(raw)
+        s.sids, s.newest = sids(raw)
+        s.ids = short_ids(raw)
         others = reviews(prs, True)
     except RuntimeError as e:
         return Snapshot(at=time.time(), error=str(e))
@@ -1091,23 +1200,62 @@ def plan(x, prompt=None, role=None):
     else:
         cwd, wt = where_review(x)
         cwd = cwd or HOME
-    cmd = ["claude", SKIP, "--bg", "-n", session_name(x, role)]
+    cmd = ["claude", SKIP, "--bg", "-n", session_name(x, role)] + (["--settings", hook_settings()] if HOOKED else [])
     if wt:
         cmd += ["-w", wt]
     return cwd, cmd + [prompt]
+
+
+def worktree_include(cwd):
+    """Have Claude copy the checkout's .env* files into the worktrees it makes (claude -w): their paths in
+    the repo's .worktreeinclude (Claude copies only the gitignored ones), which stays out of git through
+    .git/info/exclude unless it's already tracked or ignored. Lines already there stay.
+    Returns « · .worktreeinclude +N» when it added any."""
+    common = wf.sh("git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if not common.endswith("/.git"):
+        return ""
+    root = os.path.dirname(common)
+    path = os.path.join(root, ".worktreeinclude")
+    try:
+        with open(path) as f:
+            have = {l.strip().lstrip("/") for l in f if l.strip() and not l.startswith("#")}
+    except FileNotFoundError:
+        have = set()
+    except OSError:
+        return ""
+    new = [rel for rel in env_files(root) if rel not in have]
+    if not new:
+        return ""
+    with open(path, "a") as f:
+        if not have:
+            f.write("# .env* to copy into worktrees Claude makes; fleet adds what it finds (bin/fleet worktree_include)\n")
+        f.writelines(f"/{rel}\n" for rel in new)
+    known = subprocess.run(["git", "-C", root, "ls-files", "--error-unmatch", ".worktreeinclude"], capture_output=True)
+    ignored = subprocess.run(["git", "-C", root, "check-ignore", "-q", ".worktreeinclude"], capture_output=True)
+    if known.returncode and ignored.returncode:
+        os.makedirs(os.path.join(common, "info"), exist_ok=True)
+        with open(os.path.join(common, "info", "exclude"), "a") as f:
+            f.write("/.worktreeinclude\n")
+    return f" · .worktreeinclude +{len(new)}"
 
 
 def launch(x, prompt=None, role=None):
     """Start the agent. Returns a one-line result; raises RuntimeError on failure."""
     cwd, cmd = plan(x, prompt, role)
     trust(cwd)
+    env = ""
+    if "-w" in cmd:
+        try:
+            env = worktree_include(cwd)
+        except (OSError, RuntimeError):
+            pass  # the agent starts anyway, without the .env* files
     r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
     if r.returncode:
         raise RuntimeError((r.stderr or r.stdout).strip().splitlines()[-1] if (r.stderr or r.stdout).strip()
                            else f"claude exited {r.returncode}")
     m = re.search(r"backgrounded · (\w+)", r.stdout)
     return f"▶ {session_name(x, role)} startet{f' ({m.group(1)})' if m else ''} i {short(cwd)}: {cmd[-1][:60]}" \
-        + doing(x, role)
+        + env + doing(x, role)
 
 
 WORKING = (None, "tickets", "tdd", "diagnosing-bugs")  # roles that start work on the item, not just read it
@@ -1154,9 +1302,7 @@ def starts(x):
     if isinstance(x, Review):
         return [(f"/review-pr {x.id} → utkast", x, None, None),
                 ("forklar PR-en for meg (ingen kommentarer)", x, "explain", explain(x)),
-                ("test lokalt: bygg og kjør testene", x, "test",
-                 f"Sjekk ut PR !{x.id} ({x.url}), kildebranch {x.source}, i et worktree. Bygg, kjør testene og "
-                 f"det som berøres, og rapporter hva som feiler eller oppfører seg rart. Ikke post kommentarer.")]
+                ("test lokalt: bygg og kjør testene", x, "test", f"/test-pr {x.id} {x.url} {x.source}")]
     own = x.next or x  # a map's/spec's own start is its next free ticket, run as that ticket's agent
     out = [(f"{own.prompt}  «{own.title[:40]}»" if own is not x
             else "oppsummer specen: gjort, kjører, blokkert" if x.skill == "status" else x.prompt, own, None, None)]
@@ -1211,15 +1357,35 @@ def stuck(before, after):
     return [n for n, st in after.items() if st == "blocked" and before.get(n) != "blocked"]
 
 
+def row_titles(snap):
+    """{row key: «#id title» / «!id title»} for the rows agents belong to."""
+    return {x.key: f"{'#' if isinstance(x, Work) else '!'}{x.id} {x.title}"
+            for x in snap.items + [t for w in snap.items for t in w.children] + snap.prs + snap.mine}
+
+
 def notify(snap, names, what):
     """macOS notification per agent (what: «venter på deg», «er ferdig»), titled with its item or PR."""
-    titles = {x.key: f"{'#' if isinstance(x, Work) else '!'}{x.id} {x.title}"
-              for x in snap.items + [t for w in snap.items for t in w.children] + snap.prs + snap.mine}
+    titles = row_titles(snap)
     for n in names:
-        notify_one(f"{n} {what}", titles.get(owner(n), n))
+        notify_one(f"{n} {what}", titles.get(owner(n), n), snap.ids.get(n))
 
 
-def notify_one(subtitle, text):
+def notify_event(snap, name, what, text):
+    """macOS notification for a hook event: «fleet-pr-7012-fix trenger deg», the row and what the agent said."""
+    title = row_titles(snap).get(owner(name), name)
+    notify_one(f"{name} {what}", f"{title} — {text}" if text else title, snap.ids.get(name))
+
+
+def notify_one(subtitle, text, agent=None):
+    """macOS notification. agent: the short id of the agent it's about — with terminal-notifier (brew),
+    clicking it opens the agent (fleet/attach.sh), and a newer one about the same agent replaces it."""
+    tn = shutil.which("terminal-notifier")
+    if tn:
+        cmd = [tn, "-title", "fleet", "-subtitle", subtitle, "-message", text or " ", "-sound", "Glass"]
+        if agent:
+            cmd += ["-group", f"fleet-{agent}", "-execute", f"{shlex.quote(ATTACH_SH)} {shlex.quote(agent)}"]
+        if subprocess.run(cmd, capture_output=True).returncode == 0:
+            return
     script = ("on run argv\n display notification (item 2 of argv) with title \"fleet\" "
               "subtitle (item 1 of argv) sound name \"Glass\"\nend run")
     subprocess.run(["osascript", "-e", script, subtitle, text], capture_output=True)
@@ -1313,9 +1479,8 @@ def work_age(t, now, days):
 
 
 def explain(r):
-    """Prompt: explain a PR to me without touching it."""
-    return (f"Forklar PR !{r.id} «{r.title}» ({r.url}) av {r.who} for meg: hva endres og hvorfor, hva "
-            f"jeg bør se nøye på, og risiko. Bare les — ikke post kommentarer, ikke stem.")
+    """Prompt: explain a PR to me without touching it (claude/skills/explain-pr)."""
+    return f"/explain-pr {r.id} «{r.title}» av {r.who} ({r.url})"
 
 
 REREVIEW = "nye commits etter min review"
@@ -1323,13 +1488,10 @@ COMMENTS = "å svare på"  # in why when a Mine has threads where someone else h
 
 
 def answer(m):
-    """Prompt tail: deal with the threads waiting on me, answers as a draft I post."""
+    """How autopilot's fix agent handles the threads (/fix-pr's svar:): as a draft I post when someone else
+    has the last word, else not at all."""
     ids = ", ".join(str(t) for t, _, _ in m.waiting)
-    return (f" Tråder der noen andre har siste ord: {ids} (`wr threads {m.id}` viser dem). Fiks det som skal "
-            f"fikses i koden, commit og push. Svarene skriver du som utkast etter `wr draft {m.id} --format` — hele "
-            f"fila på nytt, vote \"none\", ingen comments: replies med hva du gjorde (eller hvorfor ikke), resolve "
-            f"for trådene du har fikset. Er du uenig eller usikker, svar uten resolve og legg spørsmålet i questions. "
-            f"Jeg poster med `wr post {m.id}`.")
+    return f"utkast (tråder {ids})" if ids else "ingen"
 
 
 def fp_parts(fp):
@@ -1362,27 +1524,17 @@ class Auto:
     @property
     def prompt(self):
         x = self.x
-        if isinstance(x, Mine):
-            return (f"Min PR !{x.id} i {x.repo} ({x.url}): {self.why or '; '.join(x.todo)}. Jobb på kildebranchen "
-                    f"{x.source} (`git fetch origin && git switch {x.source}` om du ikke står på den). Løs konflikter "
-                    f"ved å merge origin/{x.target} inn — ikke rebase, aldri force-push. Er en konflikt tvetydig, "
-                    f"stopp og spør meg. Få bygget grønt, commit og push til {x.source}. Ikke svar i eller resolve "
-                    f"review-tråder, ikke stem, ikke complete PR-en." + (answer(x) if COMMENTS in self.why else ""))
+        if isinstance(x, Mine):  # claude/skills/fix-pr
+            return (f"/fix-pr {x.id} {x.url} {x.source} → {x.target} — {self.why or '; '.join(x.todo)}. "
+                    f"svar: {answer(x) if COMMENTS in self.why else 'ingen'}")
         if isinstance(x, Group):
             return group_prompt(self)
         if not self.clone():
             return explain(x)
-        if self.role == "rereview":
+        if self.role == "rereview":  # claude/skills/rereview-pr
             last, head = pushed_since(x)
-            return (f"Ny runde på PR !{x.id} «{x.title}» av {x.who} ({x.url}): forfatteren har pushet siden jeg "
-                    f"postet min review ({last[:10]} → {head[:10]}). Du står i et nytt worktree. Kjør "
-                    f"`git fetch origin {x.source} {x.target}` og `git checkout --detach origin/{x.source}`. Se hva "
-                    f"som er endret med `git diff {last}..origin/{x.source}` (finnes ikke {last[:10]} lenger, mot "
-                    f"origin/{x.target}), og trådene med `wr threads {x.id}`. Avgjør for hver av mine aktive "
-                    f"tråder om den er løst i koden eller besvart godt nok. Skriv så et nytt utkast etter "
-                    f"`wr draft {x.id} --format` (behold goal fra forrige): resolve for trådene som er løst, replies der svaret ikke holder, "
-                    f"comments bare for nye funn i det som er endret, og en stemme ut fra det som gjenstår. "
-                    f"Rapporter kort her. Ikke post, ikke stem, ikke push: jeg poster med `wr post {x.id}`.")
+            return (f"/rereview-pr {x.id} «{x.title}» av {x.who} ({x.url}), {x.source} → {x.target}, "
+                    f"sist {last} → nå {head}")
         return (f"/review-pr {x.id} «{x.title}» av {x.who} ({x.url}). Du står i et nytt worktree: kjør "
                 f"`git fetch origin {x.source} {x.target}` og `git checkout --detach origin/{x.source}` og review "
                 f"her. Finnes ingen spec, hopp over Spec-aksen — ikke spør. Ikke push.")
@@ -2565,6 +2717,9 @@ def write_state(snap, everyone, open_=(), cur=None, msg="", done=False):
                           "remove": f"fleet prune --id {o.sid}"} for o in snap.orphans],
         "agents": snap.agents,
         "agentIdleSeconds": {n: round(v) for n, v in snap.quiet.items()},
+        "agentEvents": {n: {"event": e["ev"], "kind": e.get("kind"), "message": e.get("msg") or None, "at": e.get("t")}
+                        for n, e in snap.events.items()},
+        "agentEventsLog": EVENTS,
         "cleanup": [{"workItems": [i.id for i in c.items], "pr": c.tree.pr, "title": c.title, "worktree": c.tree.path,
                      "branch": c.tree.branch, "blockedBy": c.reasons, "mergedPr": (c.pr or {}).get("pullRequestId"),
                      "force": f"fleet clean --force {c.tree.path}"} for c in snap.cleanup],
@@ -2741,18 +2896,40 @@ def tui(scr, a):
         wake.set()
 
     seen = None  # agent states at the last snapshot, for notifications
+    ev, pend = Events(), []  # hook events; those of a session the list doesn't know yet, waiting for it
     fresh_at, fresh, still = None, 0.0, time.time()  # the title animates while fetching and ANIM s after
     while True:
         with lock:
             s = snap
+        new = ev.poll()
+        if any(e["sid"] not in s.sids and event_note(e) for e in new):
+            wake.set()  # started since the last refresh: get its name
+        later = []
+        for e in pend + new:
+            name = s.sids.get(e["sid"])
+            if not name:
+                if event_note(e) and time.time() - e.get("t", 0) < 120:
+                    later.append(e)
+                continue
+            if e["ev"] in ("Stop", "SessionEnd"):
+                wake.set()  # its state changed and its autopilot slot may be free: refresh now, not in up to 15 s
+            if note := event_note(e):
+                what, text = note
+                if not a.quiet and pilot.cfg["notify"]["done" if e["ev"] == "Stop" else "blocked"]:
+                    notify_event(s, name, what, text)
+                msg = f"{'✓' if e['ev'] == 'Stop' else '⏸'} {name} {what}" + (f": {text[:100]}" if text else "")
+        pend = later
+        s.events = {n: ev.last[sid] for n, sid in s.newest.items() if sid in ev.last}
         if s.at and s.agents is not seen:
-            done_ = finished(seen, s.agents)
+            hooked = {n for n, sid in s.newest.items() if sid in ev.hooked}  # these told us themselves
+            done_ = [n for n in finished(seen, s.agents) if n not in hooked]
             if done_ and not a.quiet and pilot.cfg["notify"]["done"]:
                 notify(s, done_, "er ferdig")
             names = stuck(seen, s.agents)
             if names:
-                if not a.quiet and pilot.cfg["notify"]["blocked"]:
-                    notify(s, names, "venter på deg")
+                polled = [n for n in names if n not in hooked]
+                if polled and not a.quiet and pilot.cfg["notify"]["blocked"]:
+                    notify(s, polled, "venter på deg")
                 msg = f"⏸ venter på deg: {', '.join(names)}"
             if s.merged:
                 confetti()
@@ -3177,7 +3354,8 @@ GUIDE = """\
   Starter  agenter på work items: /implement, /wayfinder, /tdd, /diagnosing-bugs, /code-review, /to-tickets
   Handler  approve, auto-complete, complete, abandon, state, sprint — uten å åpne ADO
   Rydder   worktrees, brancher og agenter når work itemet er Done eller PR-en er borte
-  Varsler  når en agent venter på meg eller er ferdig; holder macen våken; viser launchd-jobbene (J)
+  Varsler  når en agent trenger meg eller er ferdig med runden — med det den sa, med én gang (hooks);
+           holder macen våken; viser launchd-jobbene (J)
   Deler    lista med Claude (screen.txt, state.json) og Raycast (menylinje, Fleet-lista)
 
 {b}ORG{r}  {org} (alle prosjekter)
@@ -3216,7 +3394,9 @@ GUIDE = """\
 
   fleet [-a] [--no-split] [-q] [--no-autopilot]
                             levende liste, oppdateres hvert {refresh}. sekund
-                            varsler (macOS) når en fleet-agent venter på deg eller er ferdig (-q: ingen varsler)
+                            varsler (macOS) når en fleet-agent trenger deg eller er ferdig (-q: ingen varsler);
+                            agentene fleet starter melder fra selv via hooks (fleet/event.sh), FLEET_HOOKS=0 skrur av;
+                            med terminal-notifier (brew) åpner et klikk på varselet agenten (`claude attach`)
                             autopilot på, se AUTOPILOT (--no-autopilot: av denne økta)
                             i Ghostty: `claude agents` i en pane til venstre, bare økter under {home} (ikke om den fortsatt er der)
                             macen går ikke i dvale mens den kjører (skjerm/skjermsparer går fortsatt)
