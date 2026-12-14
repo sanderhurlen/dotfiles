@@ -95,6 +95,8 @@ def test_completions_are_up_to_date():
 
 
 def test_wi_new(ado, run):
+    ado.on("GET", r"/_apis/wit/workitems/8", dict(item(8, "Forelder"), fields={
+        "System.AreaPath": "Demo\\Logit", "System.IterationPath": "Demo\\Sprint 3"}))
     ado.on("POST", r"/Demo/_apis/wit/workitems/\$Bug", {"id": 50})
     ado.on("POST", r"/Demo/_apis/wit/workItems/50/comments", {})
     r = run("wi", "new", "Knapp", "virker", "ikke", "-t", "Bug", "-p", "8", "-g", "needs-triage",
@@ -107,6 +109,8 @@ def test_wi_new(ado, run):
     assert ops["/fields/System.Description"] == "<p>Steg:</p><ul><li>trykk</li><li>ingenting skjer</li></ul>"
     assert ops["/relations/-"]["rel"] == "System.LinkTypes.Hierarchy-Reverse"
     assert ops["/relations/-"]["url"].endswith("/workItems/8")
+    assert ops["/fields/System.AreaPath"] == "Demo\\Logit"
+    assert ops["/fields/System.IterationPath"] == "Demo\\Sprint 3"
     assert any("comments" in p and b == {"text": "<p>fra support</p>"} for m, p, b in ado.seen)
 
 
