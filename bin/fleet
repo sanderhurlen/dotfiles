@@ -705,6 +705,44 @@ def end(o):
     return f"✓ fjernet {o.name} ({o.sid})" + (f" · {out.splitlines()[-1][:80]}" if out else "")
 
 
+def finish_fix(m):
+    """Tidy up after my PR's fix agent once it's done: delete its session (fleet-pr-<id>-fix), its worktree
+    fleet-pr-<id>-fix and the local copy of the source branch there — only when nothing in them is lost
+    (no uncommitted changes, everything pushed). A go session that fixed it stays: it's the work item's.
+    Returns a result line; RuntimeError says what's in the way."""
+    raw, name = sessions(), f"{m.key}-fix"
+    mine_ = [a for a in raw if canon(a.get("name") or "") == name]
+    if busy := [a for a in mine_ if (a.get("state") or a.get("status")) in BUSY]:
+        raise RuntimeError(f"{name} jobber fortsatt ({busy[-1].get('state')})")
+    ts_ = linked()
+    tree = next((t for t in ts_ if t.pr == m.id and t.role == "fix"), None)
+    if tree:
+        reasons, _ = check(tree, ts_, [a for a in raw if canon(a.get("name") or "") != name], grace=0)
+        if reasons:
+            raise RuntimeError(f"{short(tree.path)}: {', '.join(reasons)}")
+    done = []
+    for a in mine_:
+        r, out = rm_session(a["id"])
+        if r.returncode:
+            raise RuntimeError(f"{name}: {out.splitlines()[-1] if out else 'claude rm feilet'}")
+        done.append(f"sesjon {a['id']}")
+    if tree and os.path.isdir(tree.path):
+        if tree.locked:
+            wf.sh("git", "-C", tree.main, "worktree", "unlock", tree.path)
+        r = subprocess.run(["git", "-C", tree.main, "worktree", "remove", tree.path], capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError(f"{short(tree.path)}: {r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'git feilet'}")
+        done.append("worktree")
+        if tree.branch and tree.branch not in ("main", "master") and subprocess.run(
+                ["git", "-C", tree.main, "branch", "-D", tree.branch], capture_output=True).returncode == 0:
+            done.append(f"lokal branch {tree.branch}")
+    if not done:
+        raise RuntimeError(f"ingen fix-sesjon eller fix-worktree for !{m.id}")
+    line = f"🧹 !{m.id} fix ferdig → fjernet {', '.join(done)}"
+    log(line)
+    return line
+
+
 def stop(o):
     r = subprocess.run(["claude", "stop", o.sid], capture_output=True, text=True)
     if r.returncode:
@@ -2381,7 +2419,7 @@ def sprint_menu(w):
     return (f"#{w.id} sprint ({here or 'ingen'})", out)
 
 
-def menu(x, pilot=None):
+def menu(x, pilot=None, agents_=None):
     """(title, [(key, label, action | submenu-builder, confirm?)]) for the row's `m` menu.
     An action returns its result line; a builder (marked by confirm "sub") returns a menu."""
     if isinstance(x, Cleanup):  # cleanup I do by hand asks nothing: choosing it is the decision
@@ -2411,6 +2449,8 @@ def menu(x, pilot=None):
     if isinstance(x, Mine):
         return (f"!{x.id} {x.title[:50]}", [
             ("f", "start fix-agent", lambda: launch(x), False),
+            *([("r", "rydd fix-agenten: drep sesjonen, fjern worktreet og den lokale branchen", lambda: finish_fix(x),
+                False)] if (agents_ or {}).get(f"{x.key}-fix", "running") not in BUSY else []),
             ("u", "sett auto-complete", lambda: auto_complete(x), False),
             *([("b", "kjør bygget på nytt (utløpt)", lambda: rebuild(x), False)] if x.pr.expired else []),
             ("c", "complete nå", lambda: complete_now(x), f"complete !{x.id} {x.title[:40]} → {x.target}?"),
@@ -3325,7 +3365,7 @@ def tui(scr, a):
             open_.discard("released")
             key = "fleet-released"
         elif k == ord("m"):
-            pop = menu(cur, pilot)
+            pop = menu(cur, pilot, s.agents)
         elif isinstance(cur, (Cleanup, Orphan, Bundle, Proposal, Gone)) and k in (10, 13, curses.KEY_ENTER, ord("v")):
             pop = menu(cur)
         elif k in (10, 13, curses.KEY_ENTER):
@@ -3622,6 +3662,7 @@ GUIDE = """\
                          z demp/slå på auto-triage · n triager nå (utriagerte) · o åpne
               fjernet    (under «fjernet fra meg»; enter gjør det samme) t ta tilbake · o åpne
               min PR     f fix-agent · u auto-complete · b bygg på nytt (utløpt) · c complete · x abandon ·
+                         r rydd ferdig fix-agent (sesjon, worktree, lokal branch; bare når alt er pushet) ·
                          p post svar-utkastet · z demp/slå på autopilot · n kjør auto nå · o åpne
               agent      x fjern (stop + rm) · s stopp
               pipeline-varsel  forslag fra `wp upkeep` (launchd kl 11) — ingenting er opprettet ennå:

@@ -596,3 +596,45 @@ def test_fleet_settled_review_agents_go_a_minute_after_they_last_worked():
            {"id": "c", "name": "fleet-pr-5-explain", "state": "blocked", "startedAt": now - 120_000},
            {"id": "d", "name": "fleet-pr-6-review", "state": "done", "startedAt": now - 120_000}]
     assert [o.sid for o in fleet.settled_agents(raw, {5})] == ["a"]
+
+
+def test_fleet_finish_fix_removes_session_worktree_and_branch_when_pushed(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    from ado import load
+    fleet = load("fleet")
+    env = {**os.environ, "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@b", "GIT_COMMITTER_NAME": "a",
+           "GIT_COMMITTER_EMAIL": "a@b"}
+    g = lambda d, *a: subprocess.run(["git", "-C", str(d), *a], check=True, env=env, capture_output=True)
+    origin, main = tmp_path / "origin.git", tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    subprocess.run(["git", "clone", "-q", str(origin), str(main)], check=True, capture_output=True)
+    g(main, "commit", "-q", "--allow-empty", "-m", "i")
+    g(main, "push", "-q", "-u", "origin", "main")
+    g(main, "branch", "feat/1-x")
+    g(main, "push", "-q", "origin", "feat/1-x")
+    tree = main / ".claude" / "worktrees" / "fleet-pr-7-fix"
+    g(main, "worktree", "add", "-q", str(tree), "feat/1-x")
+    monkeypatch.setattr(fleet, "ROOTS", [str(tmp_path)])
+    removed = []
+    monkeypatch.setattr(fleet, "rm_session", lambda sid, discard=False: removed.append(sid) or (
+        subprocess.CompletedProcess([], 0), ""))
+    monkeypatch.setattr(fleet, "log", lambda line: None)
+    m = type("M", (), {"id": 7, "key": "fleet-pr-7"})()
+    monkeypatch.setattr(fleet, "sessions", lambda: [{"id": "s1", "name": "fleet-pr-7-fix", "state": "working"}])
+    try:
+        fleet.finish_fix(m)
+        assert False, "a working fix agent is left alone"
+    except RuntimeError as e:
+        assert "jobber" in str(e)
+    (tree / "wip.txt").write_text("x")
+    monkeypatch.setattr(fleet, "sessions", lambda: [{"id": "s1", "name": "fleet-pr-7-fix", "state": "done",
+                                                     "cwd": str(tree)}])
+    try:
+        fleet.finish_fix(m)
+        assert False, "uncommitted changes stay"
+    except RuntimeError as e:
+        assert "ulagrede endringer" in str(e)
+    (tree / "wip.txt").unlink()
+    line = fleet.finish_fix(m)
+    assert removed == ["s1"] and not tree.exists() and "lokal branch feat/1-x" in line
