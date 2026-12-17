@@ -584,3 +584,15 @@ def test_fleet_done_branches_and_reading_roles(tmp_path, monkeypatch):
         fleet.log("✗ ~/x: låst")
     fleet.log("🧹 fjernet")
     assert len((tmp_path / "cleanup.log").read_text().splitlines()) == 2
+
+
+def test_fleet_settled_review_agents_go_a_minute_after_they_last_worked():
+    import time
+    from ado import load
+    fleet = load("fleet")
+    now = time.time() * 1000
+    raw = [{"id": "a", "name": "fleet-pr-5-review", "state": "done", "startedAt": now - 120_000},
+           {"id": "b", "name": "fleet-pr-5-rereview", "state": "done", "startedAt": now - 5_000},
+           {"id": "c", "name": "fleet-pr-5-explain", "state": "blocked", "startedAt": now - 120_000},
+           {"id": "d", "name": "fleet-pr-6-review", "state": "done", "startedAt": now - 120_000}]
+    assert [o.sid for o in fleet.settled_agents(raw, {5})] == ["a"]

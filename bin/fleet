@@ -662,6 +662,7 @@ def orphans(raw, keys):
 
 
 GRACE = 24 * 3600  # seconds a finished agent (and its PR worktree) stays after its transcript last changed
+SETTLED = 60  # … on a review I've posted or voted on: what it found is in the PR now; the minute lets pr-utkast's ✓ show
 
 
 def stale(os_):
@@ -888,7 +889,7 @@ def snapshot(everyone, clean=False):
             raw = sessions()
         cands = candidates(ts_, raw) + pr_cleanups(ts_, raw, {r.id for r in others} | {m.id for m in s.mine})
         done_ = {r.id for r in others if settled(r)} if clean else set()
-        quiet_ = [Cleanup(t, [], *check(t, ts_, raw)) for t in linked() if t.pr in done_] if done_ else []
+        quiet_ = [Cleanup(t, [], *check(t, ts_, raw, SETTLED)) for t in linked() if t.pr in done_] if done_ else []
     except RuntimeError as e:
         s.error = f"opprydding: {e}"
         return s
@@ -908,7 +909,7 @@ def snapshot(everyone, clean=False):
 
 def settled(r):
     """A Review I'm done with for now: I've posted my review or voted, and no draft waits to be
-    posted. Its finished agents and worktrees go after GRACE, like a gone PR's; a new push starts
+    posted. Its finished agents and worktrees go SETTLED after they last worked; a new push starts
     a fresh re-review anyway."""
     try:
         d = wr.load_draft(r.id)
@@ -927,10 +928,10 @@ def reviewed(r):
 
 
 def settled_agents(raw, ids):
-    """Finished sessions on the settled PRs ids, untouched for GRACE (those outside a worktree)."""
+    """Finished sessions on the settled PRs ids, untouched for SETTLED (those outside a worktree)."""
     keys = {f"fleet-pr-{i}" for i in ids}
     return [o for a in raw if (a.get("name") or "").startswith("fleet-") and owner(a["name"]) in keys
-            for o in [Orphan(a)] if o.finished and o.idle >= GRACE]
+            for o in [Orphan(a)] if o.finished and o.idle >= SETTLED]
 
 
 def end_line(o):
@@ -1126,15 +1127,15 @@ def cmd_branches(a):
         print(red(line) if r.returncode else green(line))
 
 
-def check(t, others, raw):
-    """(reasons it isn't safe to remove, completed PR or None). A PR's worktree also waits GRACE
+def check(t, others, raw, grace=GRACE):
+    """(reasons it isn't safe to remove, completed PR or None). A PR's worktree also waits grace
     after its agents last worked, so what they found can still be read."""
     reasons = []
     here = [a for a in raw if inside(a.get("cwd", ""), t.path)]
     busy = [a for a in here if a.get("state") != "done"]
     if busy:
         reasons.append("agent " + ", ".join(f"{a.get('name') or a['id']} {a.get('state')}" for a in busy))
-    elif t.pr and (fresh_ := [s for a in here if (s := idle(a)) is not None and s < GRACE]):
+    elif t.pr and (fresh_ := [s for a in here if (s := idle(a)) is not None and s < grace]):
         reasons.append(f"agent ferdig for {span(min(fresh_))} siden")
     if any(inside(o.path, t.path) for o in others if o is not t):
         reasons.append("har worktrees inni")
@@ -3702,7 +3703,8 @@ GUIDE = """\
   er borte fra lista (completed, abandoned, godkjent av meg), og fjernes likt — men først når agentene
   der har stått urørt {grace} t, så det de fant kan leses.
   Review-PR-er som fortsatt er i lista, men avklart (jeg har postet eller stemt, og ikke noe utkast
-  venter): ferdige agenter og PR-worktrees fjernes likt etter {grace} t urørt — men bare når ingenting
+  venter — også approve, med eller uten forslag): ferdige agenter og PR-worktrees fjernes et minutt etter at
+  de sist jobbet (det de fant står i PR-en nå) — men bare når ingenting
   står i veien; ellers blir de stående, uten å listes. Ny push → «ny runde» starter en fersk agent.
   Lesende agenter (review, rereview, explain, test, code-review) lager ingenting som skal tas vare på: worktreet
   deres fjernes selv med ulagrede endringer eller commits, og `claude rm` forkaster dem. Branchen `claude -w`
