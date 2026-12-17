@@ -9,11 +9,11 @@ const BAND = {
   },
 } as const
 const LINE = (vote: string) => ({
-  line: 'approve med forslag · 7 kommentarer', posted: false, vote, goal: 'Support ser 0 basestasjoner',
+  line: 'approve med forslag · 7 kommentarer', posted: false, vote,
   comments: [{ where: 'a.cs:1', text: 'x', skip: false }],
 })
 
-test('a group: two rows per PR, the vote steps on', async ($, on) => {
+test('a group: one row per PR, the vote steps on', async ($, on) => {
   const votes: Record<string, string> = { '8503': 'suggestions', '8505': 'approve' }
   const ran: string[][] = []
   on('command.register', () => ({ value: { command: 'x' } }))
@@ -31,7 +31,7 @@ test('a group: two rows per PR, the vote steps on', async ($, on) => {
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...BAND, surface })
     expect((await ui.find({ type: 'Text', text: /!8503 core/ }))?.text).toContain('approve med forslag')
-    expect((await ui.find({ type: 'Text', text: /skal løse/ }))?.text).toContain('basestasjoner')
+    expect(await ui.find({ type: 'Text', text: /skal løse/ })).toBeUndefined()
     expect((await ui.find({ type: 'Text', text: /forslag ▸/ }))?.text).toBe('forslag ▸')
     await ui.unmount()
   }
@@ -40,11 +40,4 @@ test('a group: two rows per PR, the vote steps on', async ($, on) => {
   await ui.unmount()
   expect(ran).toContainEqual(['wr', 'draft', '8503', '--vote', 'wait'])
 
-  const shown = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect((await shown.find({ type: 'Text', text: /skal løse/ }))?.text).toContain('▸')
-  await shown.press({ key: 'goal-8503' })
-  await shown.unmount()
-  const open = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect((await open.find({ type: 'Text', text: /▾ skal løse/ }))?.text).toContain('basestasjoner')
-  await open.unmount()
 })

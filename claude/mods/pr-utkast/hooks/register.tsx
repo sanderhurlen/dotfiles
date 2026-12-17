@@ -13,10 +13,9 @@ import type { Draft, Pr } from '../types'
 
 // the tags decline what the one-PR version stored, which outlives a reload
 const prs = atom({ plugin: 'pr-utkast', key: 'prs' } as const, [], { shape: 'prs-1' })
-const drafts = atom({ plugin: 'pr-utkast', key: 'drafts' } as const, [], { shape: 'drafts-1' })
+const drafts = atom({ plugin: 'pr-utkast', key: 'drafts' } as const, [], { shape: 'drafts-2' })
 const confirming = atom({ plugin: 'pr-utkast', key: 'confirming' } as const, null)
 const paneFor = atom({ plugin: 'pr-utkast', key: 'paneFor' } as const, null)
-const expanded = atom({ plugin: 'pr-utkast', key: 'expanded' } as const, null) // the PR whose goal shows whole
 
 const PANE = 'pr-utkast'
 const FLEET_DRAFT = /fleet-pr-(\d+)-(?:(?:re)?review|fix)/
@@ -27,7 +26,7 @@ const VOTES = [
   ['reject', 'reject', 'r'],
 ] as const
 
-type Line = { line: string; posted: boolean; vote: string; goal: string; comments: { where: string; text: string; skip: boolean }[] }
+type Line = { line: string; posted: boolean; vote: string; comments: { where: string; text: string; skip: boolean }[] }
 
 async function wr($: EngineInterface, args: string[]) {
   const { exitCode, stdout, stderr } = await $.process.run(['wr', ...args], { timeoutMs: 60_000 })
@@ -61,7 +60,6 @@ async function refresh($: EngineInterface) {
         line: found.line,
         isPosted: found.posted,
         vote: found.vote,
-        goal: found.goal ?? '',
         comments: found.comments.map(c => ({ where: c.where, text: c.text, isSkipped: c.skip })),
       })
     }
@@ -153,11 +151,9 @@ export const register: Register = on => {
     const { Box, Button, Text } = $.ui.resolve(e)
     const asking = await read($, confirming)
     const isOne = list.length === 1 // hotkeys only where they can't clash
-    const open = await read($, expanded)
 
-    // two rows per PR: the draft's line and its buttons, then what it should solve; both end in …
-    // where the band is too narrow, so a group stays as short as one PR. The vote is one button
-    // that steps through VOTES. A press on «skal løse» (l) shows it whole; it's also atop the comments pane.
+    // one row per PR: its name and the draft's line, cut with … where the band is too narrow, then
+    // short buttons. The vote is one button that steps through VOTES.
     return (
       <Box flexDirection="column">
         {list.map(d => {
@@ -191,44 +187,31 @@ export const register: Register = on => {
           const voteLabel = VOTES[at]?.[1] ?? 'stemme'
 
           return (
-            <Box key={`line-${d.id}`} flexDirection="column">
-              <Box gap={1}>
-                <Box flexShrink={1} flexGrow={1}>
-                  <Text wrap="truncate-end">📝 <Text color="cyan">{name}</Text> {d.line}</Text>
-                </Box>
-                <Box flexShrink={0} gap={1}>
-                  <Button
-                    key={`post-${d.id}`}
-                    label="Post"
-                    hotkey={isOne ? 'p' : undefined}
-                    onPress={() => update($, confirming, () => d.id)}
-                  />
-                  <Button
-                    key={`comments-${d.id}`}
-                    hotkey={isOne ? 'k' : undefined}
-                    onPress={async () => {
-                      await update($, paneFor, () => d.id)
-                      await $.ui.open({ id: PANE, title: `${name} kommentarer` })
-                    }}
-                  >
-                    <Text>💬{d.comments.length}</Text>
-                  </Button>
-                  <Button key={`vote-${d.id}`} hotkey={isOne ? 's' : undefined} onPress={() => edit($, d.id, ['--vote', nextVote])}>
-                    <Text>{voteLabel} ▸</Text>
-                  </Button>
-                </Box>
+            <Box key={`line-${d.id}`} gap={1}>
+              <Box flexShrink={1} flexGrow={1}>
+                <Text wrap="truncate-end">📝 <Text color="cyan">{name}</Text> <Text dimColor>{d.line}</Text></Text>
               </Box>
-              {d.goal ? (
+              <Box flexShrink={0} gap={1}>
                 <Button
-                  key={`goal-${d.id}`}
-                  hotkey={isOne ? 'l' : undefined}
-                  onPress={() => update($, expanded, id => (id === d.id ? null : d.id))}
+                  key={`post-${d.id}`}
+                  label="Post"
+                  hotkey={isOne ? 'p' : undefined}
+                  onPress={() => update($, confirming, () => d.id)}
+                />
+                <Button
+                  key={`comments-${d.id}`}
+                  hotkey={isOne ? 'k' : undefined}
+                  onPress={async () => {
+                    await update($, paneFor, () => d.id)
+                    await $.ui.open({ id: PANE, title: `${name} kommentarer` })
+                  }}
                 >
-                  <Text dimColor wrap={open === d.id ? 'wrap' : 'truncate-end'}>
-                    {open === d.id ? '▾' : '▸'} skal løse: {d.goal}
-                  </Text>
+                  <Text>💬{d.comments.length}</Text>
                 </Button>
-              ) : null}
+                <Button key={`vote-${d.id}`} hotkey={isOne ? 's' : undefined} onPress={() => edit($, d.id, ['--vote', nextVote])}>
+                  <Text>{voteLabel} ▸</Text>
+                </Button>
+              </Box>
             </Box>
           )
         })}
@@ -243,14 +226,12 @@ export const register: Register = on => {
     if (d === undefined) {
       return <Text dimColor>Ingen kommentarer i utkastet.</Text>
     }
-    const goal = d.goal ? <Text><Text color="yellow">skal løse:</Text> {d.goal}</Text> : null
     if (d.comments.length === 0) {
-      return <Box flexDirection="column" gap={1}>{goal}<Text dimColor>Ingen kommentarer i utkastet.</Text></Box>
+      return <Text dimColor>Ingen kommentarer i utkastet.</Text>
     }
 
     return (
       <Box flexDirection="column" gap={1}>
-        {goal}
         <Text dimColor>Trykk på en kommentar for å ta den med eller hoppe over den.</Text>
         {d.comments.map((c, i) => (
           <Button key={`comment-${i + 1}`} onPress={() => edit($, d.id, ['--skip', String(i + 1)])}>
