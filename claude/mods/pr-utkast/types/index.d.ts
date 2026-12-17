@@ -14,7 +14,8 @@ declare module 'claude-code' {
     'pr-utkast': {
       prs: Shaped<Pr[]>
       drafts: Shaped<Draft[]>
-      confirming: number | null
+      confirming: number | 'all' | null
+      gone: number[]
       paneFor: number | null
     }
   }

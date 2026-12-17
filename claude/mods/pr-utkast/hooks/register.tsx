@@ -1,6 +1,7 @@
 // pr-utkast — the review drafts a fleet agent writes (`wr draft`), above the prompt: one
 // line per PR with its summary, buttons to switch the vote and to post, and a pane to pick
-// which comments go out; /post and /utkast do the same from the prompt. The PRs come from
+// which comments go out; /post and /utkast do the same from the prompt. A group has «Post alle»
+// (p), asked once; a posted PR is a ✓ row that goes 10 s after it was posted from here. The PRs come from
 // the session's directory: fleet's worktree fleet-pr-<id>-review (or -rereview, or -fix) for one PR,
 // a group's directory with .fleet.json for several; `/utkast <id>` binds one by hand.
 // Everything about a draft — where it lives, what it says, posting it — is `wr`'s; this
@@ -16,6 +17,9 @@ const prs = atom({ plugin: 'pr-utkast', key: 'prs' } as const, [], { shape: 'prs
 const drafts = atom({ plugin: 'pr-utkast', key: 'drafts' } as const, [], { shape: 'drafts-2' })
 const confirming = atom({ plugin: 'pr-utkast', key: 'confirming' } as const, null)
 const paneFor = atom({ plugin: 'pr-utkast', key: 'paneFor' } as const, null)
+const gone = atom({ plugin: 'pr-utkast', key: 'gone' } as const, []) // PRs posted from here a while ago: no row
+
+const GONE_AFTER = 10_000
 
 const PANE = 'pr-utkast'
 const FLEET_DRAFT = /fleet-pr-(\d+)-(?:(?:re)?review|fix)/
@@ -82,8 +86,22 @@ async function post($: EngineInterface, id: number) {
   await update($, confirming, () => null)
   const result = await wr($, ['post', String(id)])
   await refresh($)
+  if (result.isOk) {
+    // the ✓ row stays a moment, then the band tidies itself
+    void $.clock.sleep(GONE_AFTER).then(() => update($, gone, ids => [...ids, id]))
+  }
 
   return result
+}
+
+// every draft not yet posted, one after the other; one toast line per PR
+async function postAll($: EngineInterface, ids: number[]) {
+  const lines = []
+  for (const id of ids) {
+    const { isOk, text } = await post($, id)
+    lines.push(isOk ? `✓ !${id}` : `✗ !${id}: ${text}`)
+  }
+  $.ui.toast(lines.join('\n'))
 }
 
 // the PR a command means: the one given, else the only one
@@ -152,16 +170,39 @@ export const register: Register = on => {
     }
     const { Box, Button, Text } = $.ui.resolve(e)
     const asking = await read($, confirming)
-    const isOne = list.length === 1 // hotkeys only where they can't clash
+    const hidden = await read($, gone)
+    const shown = list.filter(d => !(d.isPosted && hidden.includes(d.id)))
+    if (shown.length === 0) {
+      return next(e)
+    }
+    const isOne = shown.length === 1 // hotkeys only where they can't clash
+    const open = shown.filter(d => !d.isPosted)
+    const names = (ds: typeof list) => ds.map(d => (d.repo ? `!${d.id} ${d.repo}` : `!${d.id}`)).join(', ')
 
     // one row per PR: its name (opens the PR, o), then short buttons; the vote and the comments say
     // what the draft's line would. The vote is one button that steps through VOTES.
     return (
       <Box flexDirection="column">
-        {list.map(d => {
+        {asking === 'all' ? (
+          <Box key="all" gap={1}>
+            <Box flexShrink={1} flexGrow={1}>
+              <Text color="yellow" wrap="truncate-end">[y/n] Post på {names(open)}?</Text>
+            </Box>
+            <Box flexShrink={0} gap={1}>
+              <Button key="yes-all" label="Post alle" hotkey="y" onPress={() => postAll($, open.map(d => d.id))} />
+              <Button key="no-all" label="Avbryt" hotkey="n" onPress={() => update($, confirming, () => null)} />
+            </Box>
+          </Box>
+        ) : open.length > 1 ? (
+          <Box key="all" gap={1}>
+            <Box flexGrow={1} />
+            <Button key="post-all" label={`Post alle (${open.length})`} hotkey="p" onPress={() => update($, confirming, () => 'all' as const)} />
+          </Box>
+        ) : null}
+        {shown.map(d => {
           const name = d.repo ? `!${d.id} ${d.repo}` : `!${d.id}`
           if (d.isPosted) {
-            return <Text key={`line-${d.id}`} dimColor wrap="truncate-end">📝 {name} {d.line}</Text>
+            return <Text key={`line-${d.id}`} dimColor wrap="truncate-end">✓ {name} postet</Text>
           }
           if (asking === d.id) {
             return (
