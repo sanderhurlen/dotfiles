@@ -31,7 +31,7 @@ test('a group: one row per PR, the vote steps on', async ($, on) => {
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...BAND, surface })
     expect((await ui.find({ type: 'Text', text: /!8503 core/ }))?.text).toContain('!8503 core')
-    expect((await ui.find({ type: 'Text', text: /approve med forslag/ }))?.text).toBe('approve med forslag · 7 kommentarer')
+    expect(await ui.find({ type: 'Text', text: /kommentarer/ })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: /skal løse/ })).toBeUndefined()
     expect((await ui.find({ type: 'Text', text: /forslag ▸/ }))?.text).toBe('forslag ▸')
     await ui.unmount()
