@@ -1,22 +1,33 @@
 // wi-lenke — the work item this session works on, above the prompt:
-//   🎫 #<id> <title> ← #<parent> <title>   !<pr> <title>
-// o opens the item, u its parent, p its PR (the newest); the model reads the same in its system prompt.
-// The id comes from the checkout the way fleet reads it (worktree folder or branch: fleet-<id>,
-// t<id>, feat/<id>-…, Claude's worktree-fleet-<id>); not in a PR's worktree (fleet-pr-<id>-…, that's
-// pr-utkast's). `/wi <id>` picks one by hand, `/wi` goes back to the checkout's.
-// Everything about the item is `wi title <id> --json`'s.
+//   🎫 #<id> <title>  ← #<parent> <title>      [!<pr>] [↑#<parent>] [åpne]
+// o opens the item, u its parent, p its PR (the newest). The model gets the same beside the next
+// prompt whenever it changes. The id comes from the checkout the way fleet reads it (worktree folder
+// or branch: fleet-<id>, t<id>, feat/<id>-…, Claude's worktree-fleet-<id>); not in a PR's worktree
+// (fleet-pr-<id>-…, that's pr-utkast's) nor a release branch. `/wi <id>` picks one by hand, `/wi`
+// alone opens a picker over my open items. Everything about an item is `wi title <id> --json`'s;
+// it is looked up again when the id changes, after a command that may have changed it (git push,
+// az repos pr, wi), and at the latest every STALE ms.
 
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Item, Link, LinkedPr } from '../types'
+import type { Choice, Item, Link, LinkedPr } from '../types'
 
-// the tag declines the first version's item, which had no url, parent or PRs
-const item = atom({ plugin: 'wi-lenke', key: 'item' } as const, null, { shape: 'item-2' })
+// the tag declines what earlier versions stored (no fetchedAt)
+const item = atom({ plugin: 'wi-lenke', key: 'item' } as const, null, { shape: 'item-3' })
+const isStale = atom({ plugin: 'wi-lenke', key: 'isStale' } as const, false)
+const told = atom({ plugin: 'wi-lenke', key: 'told' } as const, '')
+const choices = atom({ plugin: 'wi-lenke', key: 'choices' } as const, null, { shape: 'choices-1' })
+const here = atom({ plugin: 'wi-lenke', key: 'here' } as const, null)
 
-// as bin/fleet's TREE_ID and PR_TREE
+const STALE = 5 * 60_000
+// as bin/fleet's TREE_ID and PR_TREE; a release branch's numbers are a version
 const TREE_ID = /(?:^t?|[-_/+])(\d{3,6})(?=$|[-_/+.])/
 const PR_TREE = /fleet-(?:pr-\d+-[a-z][a-z-]*|review\d+|pr\d+)$/
+const RELEASE = /^(release|hotfix|v\d)/
+// commands that may link a PR or change the item
+const CHANGES = /\bgit\s+push\b|\baz\s+repos\s+pr\b|\bwi\s+(set|link|new|comment|close)\b|\bwr\b/
+const CHECKOUT = 'checkout'
 
 type Found = Link & { parent: Link | null; prs: LinkedPr[] }
 
@@ -34,7 +45,7 @@ async function fromCheckout($: EngineInterface): Promise<{ id: number | null; is
     return { id: null, isPrTree: true }
   }
   const branch = await run($, ['git', 'branch', '--show-current'])
-  const found = TREE_ID.exec(dir) ?? TREE_ID.exec(branch)
+  const found = TREE_ID.exec(dir) ?? (RELEASE.test(branch) ? null : TREE_ID.exec(branch))
 
   return { id: found ? Number(found[1]) : null, isPrTree: false }
 }
@@ -47,31 +58,37 @@ async function lookUp($: EngineInterface, id: number): Promise<Found | null> {
   }
 }
 
-// set the item and look it up again: a PR may have come since
-async function show($: EngineInterface, id: number | null, isPinned: boolean, isPrTree: boolean) {
+// set the item, looking it up in ADO only when it's another, or stale (or isForced)
+async function show($: EngineInterface, id: number | null, isPinned: boolean, isPrTree: boolean, isForced = false) {
+  const now = await read($, item)
   if (id === null) {
     await update($, item, () => null)
     return
   }
+  const clock = await $.clock.now()
+  const isSame = now?.id === id
+  if (isSame && !isForced && !(await read($, isStale)) && clock - now.fetchedAt < STALE) {
+    if (now.isPinned !== isPinned || now.isPrTree !== isPrTree) {
+      await update($, item, () => ({ ...now, isPinned, isPrTree }))
+    }
+    return
+  }
+  await update($, isStale, () => false)
   const found = await lookUp($, id)
-  const now = await read($, item)
   await update($, item, () =>
     found
-      ? { ...found, isPinned, isPrTree }
-      : now?.id === id
-        ? { ...now, isPinned, isPrTree } // ADO didn't answer: keep what we had
-        : { id, title: '', url: '', parent: null, prs: [], isPinned, isPrTree },
+      ? { ...found, isPinned, isPrTree, fetchedAt: clock }
+      : isSame
+        ? { ...now, isPinned, isPrTree, fetchedAt: 0 } // ADO didn't answer: keep what we had, try again next time
+        : { id, title: '', url: '', parent: null, prs: [], isPinned, isPrTree, fetchedAt: 0 },
   )
 }
 
-async function refresh($: EngineInterface) {
+async function refresh($: EngineInterface, isForced = false) {
   const now = await read($, item)
-  const here = await fromCheckout($)
-  if (now?.isPinned) {
-    await show($, now.id, true, here.isPrTree)
-  } else {
-    await show($, here.id, false, here.isPrTree)
-  }
+  const at = await fromCheckout($)
+  await update($, here, () => at.id)
+  await show($, now?.isPinned ? now.id : at.id, now?.isPinned ?? false, at.isPrTree, isForced)
 }
 
 async function open($: EngineInterface, url: string) {
@@ -95,10 +112,20 @@ function brief(now: Item) {
   return lines.join('\n')
 }
 
+async function pick($: EngineInterface, value: string) {
+  await update($, choices, () => null)
+  const at = await fromCheckout($)
+  if (value === CHECKOUT) {
+    await show($, at.id, false, at.isPrTree)
+  } else {
+    await show($, Number(value), true, at.isPrTree)
+  }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: 'wi', description: 'Work itemet økta jobber på; /wi <id> velger, /wi alene tar checkoutens' })
-    await refresh($)
+    await $.command.register({ name: 'wi', description: 'Work itemet økta jobber på; /wi velger blant mine, /wi <id> tar det' })
+    await refresh($, true)
 
     return next(e)
   })
@@ -110,37 +137,82 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('command.run', { command: 'wi' }, async ($, e) => {
-    const given = e.args.trim().replace(/^#/, '')
-    const here = await fromCheckout($)
-    if (/^\d+$/.test(given)) {
-      await show($, Number(given), true, here.isPrTree)
-    } else if (given === '') {
-      await show($, here.id, false, here.isPrTree)
-    } else {
-      return { text: 'Bruk: /wi <id> velger, /wi alene tar checkoutens.' }
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const ran = await next(e)
+    if (CHANGES.test(e.command)) {
+      await update($, isStale, () => true)
     }
-    const now = await read($, item)
 
-    return { text: now ? `#${now.id} ${now.title}` : 'Ingen work item i checkouten — /wi <id>.' }
+    return ran
   })
 
-  on('prompt.compose', async ($, e, next) => {
-    const result = await next(e)
-    const now = await read($, item)
-    if (now === null) {
-      return result
-    }
+  on('command.run', { command: 'wi' }, async ($, e) => {
+    const given = e.args.trim().replace(/^#/, '')
+    if (/^\d+$/.test(given)) {
+      const at = await fromCheckout($)
+      await show($, Number(given), true, at.isPrTree)
+      const now = await read($, item)
 
-    return { sections: [...result.sections, { id: 'wi-lenke:item', text: brief(now), scope: 'session' as const }] }
+      return { text: now ? `#${now.id} ${now.title}` : `#${given}` }
+    }
+    if (given !== '') {
+      return { text: 'Bruk: /wi velger blant mine åpne, /wi <id> tar det.' }
+    }
+    const at = await fromCheckout($)
+    await update($, here, () => at.id)
+    let mine: Choice[] = []
+    try {
+      mine = JSON.parse(await run($, ['wi', 'mine', '--json'])) as Choice[]
+    } catch {
+      // ADO didn't answer: the picker still offers the checkout's
+    }
+    await update($, choices, () => mine)
+
+    return { text: 'Velg over prompten.' }
+  })
+
+  // the item beside the prompt, the first time and whenever it changed
+  on('prompt.submit', async ($, e, next) => {
+    await update($, choices, () => null) // typing on past the picker closes it
+    const now = await read($, item)
+    const text = now ? brief(now) : ''
+    if (!text || text === (await read($, told))) {
+      return next(e)
+    }
+    await update($, told, () => text)
+
+    return next({ ...e, context: [...(e.context ?? []), text] })
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    const now = await read($, item)
-    if (e.props.hasSurvey || now === null) {
+    if (e.props.hasSurvey) {
       return next(e)
     }
-    const { Box, Button, Text } = $.ui.resolve(e)
+    const { Box, Button, Select, Text } = $.ui.resolve(e)
+    const list = await read($, choices)
+    if (list !== null) {
+      const id = await read($, here)
+      const options = [
+        { value: CHECKOUT, label: id === null ? 'ingen (checkouten har ingen id)' : `checkoutens: #${id}` },
+        ...list.map(c => ({ value: String(c.id), label: `#${c.id} ${c.type} · ${c.state} — ${c.title}` })),
+      ]
+
+      return (
+        <Box flexDirection="column">
+          <Box gap={1}>
+            <Text>🎫 Hvilket work item jobber økta på?</Text>
+            <Button key="cancel" onPress={() => update($, choices, () => null)}>
+              <Text dimColor>avbryt</Text>
+            </Button>
+          </Box>
+          <Select key="pick" options={options} autoFocus onSelect={value => pick($, value)} />
+        </Box>
+      )
+    }
+    const now = await read($, item)
+    if (now === null) {
+      return next(e)
+    }
     const pr = now.prs[0]
 
     // one row: the titles shrink and end in …, the short buttons keep their width

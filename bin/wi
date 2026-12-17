@@ -845,6 +845,10 @@ def cmd_ls(a):
 
 def cmd_mine(a):
     a.assignee = a.assignee or "@me"
+    if a.json:  # claude/mods/wi-lenke's picker
+        print(json.dumps([{"id": t.id, "title": t.title, "type": t.type, "state": t.state}
+                          for t in run(wiql(where(a)), a)], ensure_ascii=False))
+        return
     cmd_ls(a)
 
 
@@ -1022,6 +1026,7 @@ def main():
 
     s = sub.add_parser("mine", help="my open items")
     filters(s)
+    s.add_argument("--json", action="store_true", help="id, title, type and state, as JSON")
     s.set_defaults(fn=cmd_mine)
 
     s = sub.add_parser("ls", help="query work items")

@@ -5,12 +5,18 @@ export type Item = Link & {
   isPrTree: boolean // the checkout is a PR's worktree: pr-utkast's keys are there, so p stays free
   parent: Link | null
   prs: LinkedPr[]
+  fetchedAt: number // ms; 0 when ADO didn't answer
 }
+export type Choice = { id: number; title: string; type: string; state: string }
 
 declare module 'claude-code' {
   interface PluginState {
     'wi-lenke': {
       item: Shaped<Item | null>
+      isStale: boolean // a command in the session may have changed the item or its PRs
+      told: string // the brief the model last got beside a prompt
+      choices: Shaped<Choice[] | null> // /wi's picker: my open items, null when it's closed
+      here: number | null // the checkout's own id, the picker's first option
     }
   }
 }
