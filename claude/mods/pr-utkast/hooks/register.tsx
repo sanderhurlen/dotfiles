@@ -1,7 +1,7 @@
 // pr-utkast — the review drafts a fleet agent writes (`wr draft`), above the prompt: one
 // line per PR with its summary, buttons to switch the vote and to post, and a pane to pick
 // which comments go out; /post and /utkast do the same from the prompt. The PRs come from
-// the session's directory: fleet's worktree fleet-pr-<id>-review (or -rereview) for one PR,
+// the session's directory: fleet's worktree fleet-pr-<id>-review (or -rereview, or -fix) for one PR,
 // a group's directory with .fleet.json for several; `/utkast <id>` binds one by hand.
 // Everything about a draft — where it lives, what it says, posting it — is `wr`'s; this
 // only shows what `wr draft --line` reports and runs `wr`.
@@ -18,7 +18,7 @@ const confirming = atom({ plugin: 'pr-utkast', key: 'confirming' } as const, nul
 const paneFor = atom({ plugin: 'pr-utkast', key: 'paneFor' } as const, null)
 
 const PANE = 'pr-utkast'
-const FLEET_REVIEW = /fleet-pr-(\d+)-(?:re)?review/
+const FLEET_DRAFT = /fleet-pr-(\d+)-(?:(?:re)?review|fix)/
 const VOTES = [
   ['approve', 'approve', 'a'],
   ['suggestions', 'forslag', 'f'],
@@ -42,7 +42,7 @@ async function find($: EngineInterface): Promise<Pr[]> {
 
     return manifest.prs
   } catch {
-    const found = FLEET_REVIEW.exec(cwd)
+    const found = FLEET_DRAFT.exec(cwd)
 
     return found ? [{ id: Number(found[1]), repo: '' }] : []
   }

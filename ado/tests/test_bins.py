@@ -342,8 +342,8 @@ def test_fleet_groups_reviews_by_shared_item_and_author(monkeypatch, tmp_path):
     assert wt is None and cwd.endswith(".claude/worktrees/fleet-wi-9249-review")
     assert '"id": 1' in (tmp_path / ".claude/worktrees/fleet-wi-9249-review/.fleet.json").read_text()
     text = auto.prompt
-    assert "worktree add --detach /src/core/.claude/worktrees/fleet-wi-9249-review" in text
-    assert "!2 bff" in text and "ingen lokal klone" in text and "wr draft <pr> --format" in text
+    assert text.startswith("/review-group 9249 «item 9249» (https://x/9249) av kari: !1 core ")
+    assert "i /src/core/.claude/worktrees/fleet-wi-9249-review; !2 bff" in text and text.endswith("ingen klone")
     pilot = fleet.Pilot.__new__(fleet.Pilot)
     pilot.c = {"triggers": ["review", "rereview"]}
     assert pilot.trigger(g)[1] == "fleet-wi-9249@review-1-2"
@@ -439,9 +439,11 @@ def test_fleet_fix_prompts_go_through_the_fix_pr_skill(monkeypatch):
     m = fleet.Mine.__new__(fleet.Mine)
     m.id, m.url, m.source, m.target, m.key, m.role = 7012, "https://x/pr/7012", "feat/a", "main", "fleet-pr-7012", "fix"
     m.title = "Eksport"
-    m.waiting = [(812, 1, None), (814, 2, None)]
+    m.waiting, m.items = [(812, 1, None), (814, 2, None)], set()
     monkeypatch.setattr(fleet.Mine, "todo", property(lambda self: ["merge-konflikter"]))
-    assert m.prompt == "/fix-pr 7012 https://x/pr/7012 feat/a → main — merge-konflikter. svar: direkte"
+    assert m.prompt == "/fix-pr 7012 https://x/pr/7012 feat/a → main — merge-konflikter. svar: utkast (tråder 812, 814)"
+    assert m.fix("direkte").endswith("svar: direkte")  # only when I pick it in enter's menu
+    assert "svar: direkte" in [p for _, _, _, p in fleet.starts(m)][1]
     auto = fleet.Auto(m, f"merge-konflikter; 2 tråder {fleet.COMMENTS}")
     assert auto.prompt.endswith("svar: utkast (tråder 812, 814)") and auto.prompt.startswith("/fix-pr 7012 ")
     assert fleet.Auto(m, "merge-konflikter").prompt.endswith("svar: ingen")
@@ -461,3 +463,47 @@ def test_fleet_notification_opens_the_agent_with_terminal_notifier(tmp_path, mon
     assert args[args.index("-execute") + 1] == f"{fleet.ATTACH_SH} ab12cd"
     assert args[args.index("-group") + 1] == "fleet-ab12cd"
     assert os.access(fleet.ATTACH_SH, os.X_OK)
+
+
+def test_fleet_review_prompt_goes_through_the_review_pr_skill(monkeypatch):
+    from ado import load
+    fleet = load("fleet")
+    monkeypatch.setattr(fleet.wr, "A", lambda: type("A", (), {"org": "https://x", "project": "Demo"})())
+    monkeypatch.setattr(fleet.Auto, "clone", lambda self: "/repo")
+    monkeypatch.setattr(fleet, "pushed_since", lambda r: None)
+    r = fleet.Review(dict(pr(41), reviewers=[{"id": "me-id", "vote": 0}]), "me-id")
+    assert fleet.Auto(r).prompt == f"/review-pr 41 «{r.title}» av {r.who} ({r.url}), {r.source} → {r.target}, fleet"
+
+
+def test_fleet_fixes_in_a_worktree_on_the_source_branch_never_in_the_main_checkout(tmp_path, monkeypatch):
+    """where_fix makes <clone>/.claude/worktrees/fleet-pr-<id>-fix on the branch itself, reuses a clean
+    worktree that has it, and refuses the main checkout and uncommitted changes."""
+    import subprocess
+    import pytest
+    from ado import load
+    fleet = load("fleet")
+    git = lambda d, *a: subprocess.run(["git", "-C", str(d), *a], check=True, capture_output=True, text=True).stdout
+    origin, clone = tmp_path / "origin", tmp_path / "clone"
+    git(tmp_path, "init", "-q", "-b", "main", str(origin))
+    git(origin, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "start")
+    git(origin, "branch", "feat/a")
+    git(tmp_path, "clone", "-q", str(origin), str(clone))
+    (clone / ".env").write_text("X=1\n")
+    monkeypatch.setattr(fleet, "clones", lambda: {("demo", "app"): str(clone)})
+    m = fleet.Mine.__new__(fleet.Mine)
+    m.id, m.project, m.repo, m.source = 7012, "Demo", "app", "feat/a"
+
+    cwd, wt = fleet.where_fix(m)
+    tree = clone / ".claude/worktrees/fleet-pr-7012-fix"
+    assert (cwd, wt) == (str(tree), None)
+    assert git(tree, "branch", "--show-current").strip() == "feat/a"  # the source branch, no branch of its own
+    assert (tree / ".env").read_text() == "X=1\n"
+    assert fleet.where_fix(m) == (str(tree), None)  # clean: used again
+    (tree / "wip.txt").write_text("mitt\n")
+    with pytest.raises(RuntimeError, match="ucommittede endringer"):
+        fleet.where_fix(m)
+    (tree / "wip.txt").unlink()
+    git(clone, "worktree", "remove", "--force", str(tree))  # .env is untracked
+    git(clone, "switch", "-q", "feat/a")
+    with pytest.raises(RuntimeError, match="hovedcheckouten"):
+        fleet.where_fix(m)

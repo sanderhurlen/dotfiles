@@ -19,7 +19,10 @@ From `$ARGUMENTS`: the PR id, then (when fleet starts you) its URL, `source → 
 `az repos pr show --id <id> --query '{source: sourceRefName, target: targetRefName}'`. Missing what is
 wrong: check the build, the conflicts and `wr threads <id>` yourself.
 
-Work on the source branch: `git fetch origin && git switch <source>` if you're not on it.
+When fleet starts you, you stand in a worktree on the source branch. Else switch to it, but only in a
+checkout without uncommitted changes: they may be my work in progress, so stop and ask. Then
+`git fetch origin` and bring the branch up to `origin/<source>` with `git merge --ff-only`; if it has
+diverged, stop and ask.
 
 ## 2. Conflicts
 
@@ -37,9 +40,14 @@ the cause, not the test.
 After `svar:`; none given means `utkast`.
 
 - **utkast**: Threads where someone else has the last word (`wr threads <id>`). Fix what should be fixed in
-  the code. The answers are a draft per `wr draft <id> --format`: the whole file, vote `"none"`, no
-  `comments`; `replies` with what you did (or why not), `resolve` for the threads you fixed. Disagree or
-  unsure: reply without resolve and put the question in `questions`. I post it with `wr post <id>`.
+  the code. The answers are a draft per `wr draft <id> --format`, vote `"none"`, no `comments`; `replies`
+  with what you did (or why not), `resolve` for the threads you fixed. Disagree or unsure: reply without
+  resolve and put the question in `questions`. I post it with `wr post <id>`.
+
+  Look at `wr draft <id>` first. A draft that isn't posted yet may hold my edits: update it, don't start
+  over. Keep its entries for threads that still wait, as they stand (my `skip`, my wording, my
+  `questions`). Add the threads it lacks, and drop entries for threads that no longer wait. With no draft,
+  or one already posted, write a new one.
 - **direkte**: Fix, reply in the thread and set it resolved. Disagree: reply with why and leave it active.
 - **ingen**: Leave the threads alone: no replies, no resolve.
 

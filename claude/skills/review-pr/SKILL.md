@@ -3,8 +3,9 @@ name: review-pr
 description: >
     Review a pull request (Azure DevOps or GitHub) into a draft I go through before anything is posted,
     and post its comments, replies and vote when I say so. Use when the user asks to review, check or look
-    at a PR, gives a PR number/URL, or wants to post or reply in a PR's threads.
-argument-hint: '[pr-number | url]'
+    at a PR, gives a PR number/URL, or wants to post or reply in a PR's threads, or when fleet starts a
+    review agent ("/review-pr 6966 … fleet").
+argument-hint: '[pr-number | url] [«title» av <author> (url), source → target, fleet]'
 allowed-tools: Bash, Read, Grep, Glob, Skill
 ---
 
@@ -18,6 +19,10 @@ we adjust it together, and it is posted when I say so. Talk to me in Norwegian.
 From `$ARGUMENTS`: a number (`42`, `!42`, `#42`) or a URL. None given: the PR whose source branch is the
 current branch; else list my open review requests and ask.
 
+When fleet starts you, `$ARGUMENTS` also carries the title, author, URL and `source → target`, and ends
+in `fleet`. Then nobody answers questions while you work: don't ask, decide, and put what I must decide
+in `questions`. You stand in a new worktree fleet made for you. Never push.
+
 Platform from `git remote get-url origin`: `dev.azure.com` → Azure DevOps (`wr`, `az repos`), `github.com`
 → GitHub (`gh`).
 
@@ -30,8 +35,8 @@ No spec at all: say so in the goal, and skip the Spec axis below.
 
 ## 3. Review
 
-Check out the source in a worktree, unless you already stand in one (a fleet agent's directory):
-`git fetch origin <source> <target>` and `git worktree add --detach .claude/worktrees/pr-<id> origin/<source>`.
+Check out the source in a worktree: `git fetch origin <source> <target>`, then in fleet's worktree
+`git checkout --detach origin/<source>`, else `git worktree add --detach .claude/worktrees/pr-<id> origin/<source>`.
 
 Run `/code-review` there with `origin/<target>` as the fixed point and the goal's work items as spec. Then
 weigh every finding against the goal: does the PR solve it — **ja**, **delvis** or **nei** — and what is
