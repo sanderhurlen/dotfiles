@@ -114,7 +114,7 @@ _bins_wp() {
     'fix:background Claude agent fixing a failed run'
     'watch:==SUPPRESS=='
     'issues:warnings and errors in a run, or in each pipeline'\''s last finished run'
-    'upkeep:pipeline warnings → proposals; --ok\: Issue per problem, Task + fleet agent per repo'
+    'upkeep:pipeline warnings → proposals; --fix\: agent per repo now; --ok\: via Issue + Tasks'
     'open:open run in browser'
     'help:forklaring av kommandoer og taster'
   )
@@ -130,7 +130,7 @@ _bins_wp() {
     (fix) _arguments '1:id: ' '(-n --dry-run)'{-n,--dry-run}'[print the command, don'\''t start it]' ;;
     (watch) ;;
     (issues) _arguments '1::id: ' '(-A --all)'{-A,--all}'[whole project, not just this repo]' '(-p --pipeline)'{-p,--pipeline}'[pipeline name contains]:pipeline: ' '(-b --branch)'{-b,--branch}'[]:branch: ' '(-m --mine)'{-m,--mine}'[]' '(-w --waiting)'{-w,--waiting}'[only runs waiting for approval]' '(-n --count)'{-n,--count}'[]:count: ' '(-g --group)'{-g,--group}'[grouped per pipeline, 3 newest runs each]' ;;
-    (upkeep) _arguments '(-A --all)'{-A,--all}'[whole project, not just this repo]' '(-p --pipeline)'{-p,--pipeline}'[pipeline name contains]:pipeline: ' '(-b --branch)'{-b,--branch}'[]:branch: ' '(-m --mine)'{-m,--mine}'[]' '(-w --waiting)'{-w,--waiting}'[only runs waiting for approval]' '(-n --count)'{-n,--count}'[]:count: ' '(-g --group)'{-g,--group}'[grouped per pipeline, 3 newest runs each]' '--dry-run[find, but don'\''t save the proposals]' '--ok[create the proposal'\''s Issue, Tasks and agents]:KEY: ' '--no-agents[with --ok\: Issue and Tasks, no agents]' '--skip[don'\''t propose it again]:KEY: ' '--notify[macOS notification for new proposals (launchd)]' ;;
+    (upkeep) _arguments '(-A --all)'{-A,--all}'[whole project, not just this repo]' '(-p --pipeline)'{-p,--pipeline}'[pipeline name contains]:pipeline: ' '(-b --branch)'{-b,--branch}'[]:branch: ' '(-m --mine)'{-m,--mine}'[]' '(-w --waiting)'{-w,--waiting}'[only runs waiting for approval]' '(-n --count)'{-n,--count}'[]:count: ' '(-g --group)'{-g,--group}'[grouped per pipeline, 3 newest runs each]' '--dry-run[find, but don'\''t save the proposals]' '--fix[fix now\: an agent per repo, no work items]:KEY: ' '--ok[via work items\: Issue, a Task and an agent per repo]:KEY: ' '--skip[don'\''t propose it again]:KEY: ' '--notify[macOS notification for new proposals (launchd)]' ;;
     (open) _arguments '1:id: ' ;;
     (help) _arguments '1::topic:(live ls approve follow fix watch issues upkeep open help)' ;;
   esac

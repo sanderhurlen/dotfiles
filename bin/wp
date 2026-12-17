@@ -15,9 +15,10 @@
 #   wp fix 23536             background Claude agent fixing the failed run (fleet's launcher)
 #   wp issues [23536]        warnings and errors in a run, or in each pipeline's last finished run, by message
 #   wp upkeep -A [--dry-run] pipeline warnings → proposals (launchd: 11:00); nothing is created until I decide,
-#                            here or in fleet: a Teknisk forbedring Issue per problem, a Task per repo, and a
-#                            fleet agent per new Task that fixes it in a worktree and opens a PR
-#   wp upkeep --ok KEY [--no-agents] · --skip KEY   create a proposal / don't propose it again
+#                            here or in fleet, between two ways to fix one:
+#   wp upkeep --fix KEY      now: a fleet agent per repo fixes it in a worktree and opens a PR, no work items
+#   wp upkeep --ok KEY       via work items: a Teknisk forbedring Issue, a Task per repo, an agent per Task
+#   wp upkeep --skip KEY     don't propose it again
 #   wp open 23536            open run in browser
 #   wp -g                    grouped per pipeline, the last few runs of each
 #   wp help                  explained (Norwegian)
@@ -52,7 +53,8 @@ POLL = 30     # seconds between the follow watcher's checks
 FORGET = datetime.timedelta(days=2)  # followed runs queued longer ago than this are dropped
 CACHE = os.path.expanduser("~/.cache/wp")
 FOLLOW = os.path.join(CACHE, "follow.json")
-UPKEEP = os.path.join(CACHE, "upkeep.json")  # {problem: {issue, messages, tasks: {repo: task}, proposed, skipped}}
+UPKEEP = os.path.join(CACHE, "upkeep.json")  # {problem: {issue, messages, tasks: {repo: task}, fixing, proposed, skipped}}
+FIXING = 7 * 86400  # a repo fixed without a Task isn't proposed again this long, so its PR has time to merge
 TAGS = ("Teknisk forbedring", "Pipeline vedlikehold")
 
 
@@ -704,7 +706,7 @@ def cmd_issues(a):
         print()
 
 
-# ── upkeep: pipeline warnings → proposals; accepted: Teknisk forbedring Issue, a Task and a fleet agent per repo ────
+# ── upkeep: pipeline warnings → proposals; fixed now (an agent per repo) or via a Teknisk forbedring Issue and Tasks ─
 
 BUILD_OUTPUT = re.compile(r"\(\d+(,\d+)*\)\s*:\s*warning\b", re.I)  # file(line,col): warning X — the build's own
 DONE = ("Done", "Closed", "Removed")
@@ -794,32 +796,38 @@ def item_url(id):
 
 
 class Upkeep:
-    """A pipeline-warning Task, as fleet.launch wants it: the Task's own fleet agent (fleet-wi-<id>-go)
-    in the repo's clone, worktree fleet-<id> — so fleet shows it on the Task's row."""
-    role = "go"
+    """A pipeline-warning fix, as fleet.launch wants it. With a Task: the Task's own fleet agent
+    (fleet-wi-<id>-go) in the repo's clone, worktree fleet-<id>, so fleet shows it on the Task's row.
+    Without (fix now, key = the problem's): fleet-upkeep-<key>-<repo> in worktree fleet-upkeep-<key>."""
 
-    def __init__(self, task, repo, msgs, hits):
-        self.task, self.repo, self.key = task, repo, f"fleet-wi-{task}"
+    def __init__(self, repo, msgs, hits, task=None, key=None):
+        self.task, self.repo = task, repo
+        self.key = f"fleet-wi-{task}" if task else f"fleet-upkeep-{key[:8]}-{re.sub(r'[^a-z0-9]+', '-', repo.lower())}"
+        self.tree = f"fleet-{task}" if task else f"fleet-upkeep-{key[:8]}"
+        self.role = "go" if task else None
         where = "".join(f"\n- {r.pipeline} {r.number} ({r.url}): {', '.join(ws)}" for r, ws in hits)
+        intro = f"Task #{task} ({item_url(task)}): pipelinene" if task else "Pipelinene"
         self.prompt = (
-            f"Task #{task} ({item_url(task)}): pipelinene i {repo} gir dette varselet i Azure DevOps:\n"
+            f"{intro} i {repo} gir dette varselet i Azure DevOps:\n"
             + "".join(f"\n> {m}" for m in msgs) + f"\n\nBerørt:{where}\n\n"
-            f"`wi set {task} -s Doing`. Oppdater pipeline-oppsettet i repoet så varselet forsvinner — minst mulig, "
-            f"ikke noe annet. Kommer det fra en template i et annet repo (pipeline-templates), fiks bare det som "
-            f"ligger her og si hva som må endres der. Commit, push branchen og lag PR mot default-branchen med "
-            f"tasken lenket (`az repos pr create --work-items {task}`). Ikke complete PR-en. Kan det ikke fikses i "
-            f"repoet (service connection, innstilling i portalen, …): ikke endre noe, men skriv hva som må gjøres "
-            f"manuelt i tasken (`wi comment {task} \"…\"`).")
+            + (f"`wi set {task} -s Doing`. " if task else "")
+            + "Oppdater pipeline-oppsettet i repoet så varselet forsvinner — minst mulig, "
+            "ikke noe annet. Kommer det fra en template i et annet repo (pipeline-templates), fiks bare det som "
+            "ligger her og si hva som må endres der. Commit, push branchen og lag PR mot default-branchen"
+            + (f" med tasken lenket (`az repos pr create --work-items {task}`)" if task else "")
+            + ". Ikke complete PR-en. Kan det ikke fikses i repoet (service connection, innstilling i portalen, …): "
+            + (f"ikke endre noe, men skriv hva som må gjøres manuelt i tasken (`wi comment {task} \"…\"`)."
+               if task else "ikke endre noe, men si hva som må gjøres manuelt."))
 
     def where(self):
         main = fleet().clones().get((A().project.lower(), self.repo.lower()))
         if not main:
             raise RuntimeError(f"ingen lokal klone av {A().project}/{self.repo}")
-        return main, f"fleet-{self.task}"
+        return main, self.tree
 
 
 def upkeep_state():
-    """{key: {issue?, messages, tasks: {repo: task}, proposed?, skipped?}} — see find_upkeep()."""
+    """{key: {issue?, messages, tasks: {repo: task}, fixing?: {repo: iso}, proposed?, skipped?}} — see find_upkeep()."""
     try:
         with open(UPKEEP) as f:
             return json.load(f)
@@ -835,7 +843,7 @@ def save_upkeep(state):
 
 
 def proposals():
-    """[(key, proposal)] waiting for my decision (`wp upkeep --ok/--skip`, fleet), most repos first.
+    """[(key, proposal)] waiting for my decision (`wp upkeep --fix/--ok/--skip`, fleet), most repos first.
     proposal: {title, messages, portal, issue (open Issue it adds to, or None), repos: {repo: [hit]},
     found}; hit: {pipeline, number, url, where: [job]}."""
     out = [(k, s["proposed"]) for k, s in upkeep_state().items() if s.get("proposed") and not s.get("skipped")]
@@ -844,7 +852,8 @@ def proposals():
 
 def find_upkeep(a, save=True):
     """Pipeline warnings → proposals in UPKEEP; creates nothing in ADO. A problem whose Issue is open
-    is proposed again only for repos it has no Task for; a skipped one keeps its proposal up to date
+    is proposed again only for repos it has no Task for, and one fixed now only for repos it hasn't
+    fixed the last FIXING seconds; a skipped one keeps its proposal up to date
     but isn't returned. Returns [(key, proposal, new)]: new = not proposed like this before."""
     state, out, seen = upkeep_state(), [], set()
     rs = latest(a)
@@ -856,8 +865,9 @@ def find_upkeep(a, save=True):
         if s.get("issue") and not still_open(s["issue"]):
             s.pop("issue")  # done or gone, and the warning is still there: a new round
             s["tasks"] = {}
-        new = [] if portal else [r for r in repos if r not in s["tasks"]]
-        if s.get("issue") and not new:
+        fixing = s["fixing"] = {r: t for r, t in s.get("fixing", {}).items() if not stale(t)}
+        new = [] if portal else [r for r in repos if r not in s["tasks"] and r not in fixing]
+        if not new and (s.get("issue") or not portal):
             s.pop("proposed", None)
             continue
         old = s.get("proposed")
@@ -878,6 +888,10 @@ def find_upkeep(a, save=True):
     return [(k, p, n) for k, p, n in out if not state[k].get("skipped")]
 
 
+def stale(iso):
+    return (datetime.datetime.now().astimezone() - datetime.datetime.fromisoformat(iso)).total_seconds() > FIXING
+
+
 def pick(key):
     """The upkeep state and the full key a key (or its prefix) names."""
     state = upkeep_state()
@@ -887,9 +901,33 @@ def pick(key):
     return state, hit[0]
 
 
-def accept(key, agents=True):
-    """Create what the proposal asks for: the Issue (unless an open one exists), a Task per repo, and
-    unless agents=False a fleet agent per Task. Returns result lines; raises RuntimeError."""
+def fix_now(key):
+    """Fix the proposal without work items: a fleet agent per repo. Returns result lines; raises RuntimeError."""
+    state, key = pick(key)
+    s = state[key]
+    p = s.get("proposed")
+    if not p:
+        raise RuntimeError(f"{key}: ingenting foreslått")
+    if p["portal"]:
+        raise RuntimeError(f"{p['title']}: fikses i portalen, ikke i repoene")
+    out, now = [], datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    for repo, hs in p["repos"].items():
+        try:
+            out.append(fleet().launch(Upkeep(repo, p["messages"], [(argparse.Namespace(**h), h["where"]) for h in hs],
+                                             key=key)))
+            s.setdefault("fixing", {})[repo] = now
+        except RuntimeError as e:
+            out.append(f"{repo}: ingen agent — {e}")
+    if s.get("fixing"):
+        s.pop("proposed")
+        s.pop("skipped", None)
+    save_upkeep(state)
+    return out
+
+
+def accept(key):
+    """Fix the proposal via work items: the Issue (unless an open one exists), a Task per repo, and
+    a fleet agent per Task. Returns result lines; raises RuntimeError."""
     state, key = pick(key)
     s = state[key]
     p = s.get("proposed")
@@ -917,11 +955,8 @@ def accept(key, agents=True):
                 + html_list(affected(hits(repo), esc)))
         tid = s["tasks"][repo] = create("Task", f"{repo}: {p['title']}", body, parent=s["issue"])
         save_upkeep(state)
-        if not agents:
-            out.append(f"#{tid} {repo}")
-            continue
         try:
-            out.append(fleet().launch(Upkeep(tid, repo, p["messages"], hits(repo))))
+            out.append(fleet().launch(Upkeep(repo, p["messages"], hits(repo), task=tid)))
         except RuntimeError as e:
             out.append(f"#{tid} {repo}: ingen agent — {e}")
     s.pop("proposed")
@@ -940,11 +975,14 @@ def skip(key):
 
 def cmd_upkeep(a):
     try:
-        if a.skip or a.ok:
+        if a.skip or a.ok or a.fix:
             for k in a.skip:
                 print(dim(skip(k)))
+            for k in a.fix:
+                for line in fix_now(k):
+                    print(green(line))
             for k in a.ok:
-                for line in accept(k, agents=not a.no_agents):
+                for line in accept(k):
                     print(green(line))
             return
     except RuntimeError as e:
@@ -958,7 +996,7 @@ def cmd_upkeep(a):
         for repo, hs in [] if p["portal"] else p["repos"].items():
             print(dim(f"    + Task {repo}: " + ", ".join(h["pipeline"] for h in hs)))
     if found and not a.dry_run:
-        print(dim("\nopprett: wp upkeep --ok <nøkkel> [--no-agents] · avvis: wp upkeep --skip <nøkkel> · eller i fleet"))
+        print(dim("\nfiks nå: wp upkeep --fix <nøkkel> · via work item: --ok <nøkkel> · avvis: --skip <nøkkel> · eller i fleet"))
     news = [p["title"] for _, p, new in found if new]
     if a.notify and news:
         notify(f"{len(news)} nye pipeline-varsler", "avgjør i fleet: " + "; ".join(news))
@@ -987,10 +1025,12 @@ GUIDE = """\
   wp upkeep [filtre]      varslene om selve pipelinene (ikke kompilatorvarsler) → forslag, ett per problem
                           med nøkkel. Oppretter ingenting i ADO; launchd kjører `wp upkeep -A --notify` kl 11
                           og varsler om nye forslag. Avgjør i fleet (seksjonen «Pipeline-varsler») eller her:
-  wp upkeep --ok <nøkkel> én Issue (tags {tags}, gjeldende sprint, tildelt meg), en Task per repo
-                          og en fleet-agent per ny Task som fikser i worktree fleet-<task> og lager PR
-                          (--no-agents: bare Issue og Tasks). Nye repos får Task i samme Issue, ny Issue
-                          først når den gamle er lukket. Nøkkelen kan forkortes.
+  wp upkeep --fix <nøkkel> fiks nå: en fleet-agent per repo fikser i worktree fleet-upkeep-<nøkkel> og lager
+                          PR, uten work items. Repoene foreslås ikke igjen på 7 dager
+  wp upkeep --ok <nøkkel> via work item: én Issue (tags {tags}, gjeldende sprint, tildelt meg), en Task
+                          per repo og en fleet-agent per ny Task som fikser i worktree fleet-<task> og lager
+                          PR. Nye repos får Task i samme Issue, ny Issue først når den gamle er lukket.
+                          Portal-varsler: bare Issue. Nøkkelen kan forkortes.
   wp upkeep --skip <nøkkel>  avvis: foreslås ikke igjen (--ok oppretter den likevel)
                           Alt huskes i ~/.cache/wp/upkeep.json. --dry-run: finn, men lagre ikke forslagene
   wp open <run>           åpne i nettleser
@@ -1107,11 +1147,11 @@ def main():
     filters(s)
     s.set_defaults(fn=cmd_issues)
 
-    s = sub.add_parser("upkeep", help="pipeline warnings → proposals; --ok: Issue per problem, Task + fleet agent per repo")
+    s = sub.add_parser("upkeep", help="pipeline warnings → proposals; --fix: agent per repo now; --ok: via Issue + Tasks")
     filters(s)
     s.add_argument("--dry-run", action="store_true", help="find, but don't save the proposals")
-    s.add_argument("--ok", action="append", default=[], metavar="KEY", help="create the proposal's Issue, Tasks and agents")
-    s.add_argument("--no-agents", action="store_true", help="with --ok: Issue and Tasks, no agents")
+    s.add_argument("--fix", action="append", default=[], metavar="KEY", help="fix now: an agent per repo, no work items")
+    s.add_argument("--ok", action="append", default=[], metavar="KEY", help="via work items: Issue, a Task and an agent per repo")
     s.add_argument("--skip", action="append", default=[], metavar="KEY", help="don't propose it again")
     s.add_argument("--notify", action="store_true", help="macOS notification for new proposals (launchd)")
     s.set_defaults(fn=cmd_upkeep)

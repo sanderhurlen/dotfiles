@@ -754,15 +754,19 @@ def event_note(e):
 
 
 class Proposal:
-    """A pipeline warning `wp upkeep` found and proposes an Issue, Tasks and agents for (wp.proposals())."""
+    """A pipeline warning `wp upkeep` found (wp.proposals()): fix it now (an agent per repo) or via an Issue and Tasks."""
     def __init__(self, k, p):
         self.id, self.p, self.key = k, p, f"upkeep-{k}"
         self.title, self.repos = p["title"], list(p["repos"])
         self.url = next((h["url"] for hs in p["repos"].values() for h in hs), None)
 
 
-def accept(x, agents=True):
-    return " · ".join(wp.accept(x.id, agents)) or "ingenting å opprette"
+def accept(x):
+    return " · ".join(wp.accept(x.id)) or "ingenting å opprette"
+
+
+def fix_now(x):
+    return " · ".join(wp.fix_now(x.id))
 
 
 class Snapshot:
@@ -2216,9 +2220,9 @@ def menu(x, pilot=None):
         what = "Issue" if x.p["portal"] else f"{n} Task{s_} i #{x.p['issue']}" if x.p["issue"] else f"Issue + {n} Task{s_}"
         agents_ = f"{n} agent{'er' if n > 1 else ''}"
         return (f"⚠ {x.title[:50]}", [
-            *([] if x.p["portal"] else [("c", f"opprett {what} og start {agents_}", lambda: accept(x),
-                                         f"opprett {what} og start {agents_} for «{x.title[:40]}»?")]),
-            ("t", f"opprett {what}" + ("" if x.p["portal"] else ", uten agenter"), lambda: accept(x, False),
+            *([] if x.p["portal"] else [("f", f"fiks nå: {agents_}, uten work item", lambda: fix_now(x),
+                                         f"start {agents_} for «{x.title[:40]}»?")]),
+            ("w", f"via work item: {what}" + ("" if x.p["portal"] else f" + {agents_}"), lambda: accept(x),
              f"opprett {what} for «{x.title[:40]}»?"),
             ("x", "avvis (foreslås ikke igjen)", lambda: wp.skip(x.id), False),
             *([("o", "åpne run", lambda: subprocess.run(["open", x.url]) and "", False)] if x.url else [])])
@@ -2731,7 +2735,7 @@ def write_state(snap, everyone, open_=(), cur=None, msg="", done=False):
                      "force": f"fleet clean --force {c.tree.path}"} for c in snap.cleanup],
         "pipelineProposals": [{"key": x.id, "title": x.title, "issue": x.p["issue"], "portal": x.p["portal"],
                                "repos": x.repos, "messages": x.p["messages"], "found": x.p["found"],
-                               "accept": f"wp upkeep --ok {x.id}", "acceptWithoutAgents": f"wp upkeep --ok {x.id} --no-agents",
+                               "fixNow": f"wp upkeep --fix {x.id}", "viaWorkItem": f"wp upkeep --ok {x.id}",
                                "skip": f"wp upkeep --skip {x.id}"} for x in snap.proposals],
         "cleanedThisRefresh": snap.cleaned, "cleanupLog": LOG,
         "autopilot": {"status": snap.autohead or None, "rows": {k: c for k, (c, _) in snap.auto.items()},
@@ -3445,7 +3449,7 @@ GUIDE = """\
                          p post svar-utkastet · z demp/slå på autopilot · n kjør auto nå · o åpne
               agent      x fjern (stop + rm) · s stopp
               pipeline-varsel  forslag fra `wp upkeep` (launchd kl 11) — ingenting er opprettet ennå:
-                         c opprett Issue + Task per repo og start agentene · t bare Issue + Tasks ·
+                         f fiks nå (agent per repo, uten work item) · w via work item (Issue + Task og agent per repo) ·
                          x avvis (foreslås ikke igjen) · o åpne run · enter viser valgene
             complete og abandon spør y/n først; rydding (x, f) gjør det med en gang. esc lukker.
   v         VS Code i itemets worktree (⎇ på linja). Kopierer .env* fra hovedtreet dit
