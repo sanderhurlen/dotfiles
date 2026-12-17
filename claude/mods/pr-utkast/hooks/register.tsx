@@ -153,61 +153,70 @@ export const register: Register = on => {
     const asking = await read($, confirming)
     const isOne = list.length === 1 // hotkeys only where they can't clash
 
+    // two rows per PR: the draft's line and its buttons, then what it should solve; both end in …
+    // where the band is too narrow, so a group stays as short as one PR. The vote is one button
+    // that steps through VOTES. The whole goal and comments are in the pane and /utkast.
     return (
       <Box flexDirection="column">
         {list.map(d => {
           const name = d.repo ? `!${d.id} ${d.repo}` : `!${d.id}`
           if (d.isPosted) {
-            return <Text key={`line-${d.id}`} dimColor>📝 {name} {d.line}</Text>
+            return <Text key={`line-${d.id}`} dimColor wrap="truncate-end">📝 {name} {d.line}</Text>
           }
           if (asking === d.id) {
             return (
               <Box key={`line-${d.id}`} gap={1}>
-                <Text color="yellow">[y/n] Post på {name}: {d.line}?</Text>
-                <Button
-                  key={`yes-${d.id}`}
-                  label="Post"
-                  hotkey="y"
-                  onPress={async () => {
-                    const { text } = await post($, d.id)
-                    $.ui.toast(text)
-                  }}
-                />
-                <Button key={`no-${d.id}`} label="Avbryt" hotkey="n" onPress={() => update($, confirming, () => null)} />
+                <Box flexShrink={1} flexGrow={1}>
+                  <Text color="yellow" wrap="truncate-end">[y/n] Post på {name}: {d.line}?</Text>
+                </Box>
+                <Box flexShrink={0} gap={1}>
+                  <Button
+                    key={`yes-${d.id}`}
+                    label="Post"
+                    hotkey="y"
+                    onPress={async () => {
+                      const { text } = await post($, d.id)
+                      $.ui.toast(text)
+                    }}
+                  />
+                  <Button key={`no-${d.id}`} label="Avbryt" hotkey="n" onPress={() => update($, confirming, () => null)} />
+                </Box>
               </Box>
             )
           }
+          const at = VOTES.findIndex(([vote]) => vote === d.vote)
+          const [nextVote] = VOTES[(at + 1) % VOTES.length] ?? VOTES[0]
+          const voteLabel = VOTES[at]?.[1] ?? 'stemme'
 
           return (
             <Box key={`line-${d.id}`} flexDirection="column">
-              {d.goal ? <Text><Text color="yellow">skal løse:</Text> {d.goal}</Text> : null}
-              <Text>📝 {name} utkast: {d.line}</Text>
               <Box gap={1}>
-                <Button
-                  key={`post-${d.id}`}
-                  label="Post"
-                  hotkey={isOne ? 'p' : undefined}
-                  onPress={() => update($, confirming, () => d.id)}
-                />
-                <Button
-                  key={`comments-${d.id}`}
-                  label={`Kommentarer (${d.comments.length})`}
-                  hotkey={isOne ? 'k' : undefined}
-                  onPress={async () => {
-                    await update($, paneFor, () => d.id)
-                    await $.ui.open({ id: PANE, title: `${name} kommentarer` })
-                  }}
-                />
-                <Text dimColor>stemme:</Text>
-                {VOTES.map(([vote, label, key]) => (
+                <Box flexShrink={1} flexGrow={1}>
+                  <Text wrap="truncate-end">📝 <Text color="cyan">{name}</Text> {d.line}</Text>
+                </Box>
+                <Box flexShrink={0} gap={1}>
                   <Button
-                    key={`vote-${d.id}-${vote}`}
-                    label={d.vote === vote ? `[${label}]` : label}
-                    hotkey={isOne ? key : undefined}
-                    onPress={() => edit($, d.id, ['--vote', vote])}
+                    key={`post-${d.id}`}
+                    label="Post"
+                    hotkey={isOne ? 'p' : undefined}
+                    onPress={() => update($, confirming, () => d.id)}
                   />
-                ))}
+                  <Button
+                    key={`comments-${d.id}`}
+                    hotkey={isOne ? 'k' : undefined}
+                    onPress={async () => {
+                      await update($, paneFor, () => d.id)
+                      await $.ui.open({ id: PANE, title: `${name} kommentarer` })
+                    }}
+                  >
+                    <Text>💬{d.comments.length}</Text>
+                  </Button>
+                  <Button key={`vote-${d.id}`} hotkey={isOne ? 's' : undefined} onPress={() => edit($, d.id, ['--vote', nextVote])}>
+                    <Text>{voteLabel} ▸</Text>
+                  </Button>
+                </Box>
               </Box>
+              {d.goal ? <Text dimColor wrap="truncate-end">   skal løse: {d.goal}</Text> : null}
             </Box>
           )
         })}
@@ -219,12 +228,17 @@ export const register: Register = on => {
     const { Box, Button, Text } = $.ui.resolve(e)
     const id = await read($, paneFor)
     const d = (await read($, drafts)).find(one => one.id === id)
-    if (d === undefined || d.comments.length === 0) {
+    if (d === undefined) {
       return <Text dimColor>Ingen kommentarer i utkastet.</Text>
+    }
+    const goal = d.goal ? <Text><Text color="yellow">skal løse:</Text> {d.goal}</Text> : null
+    if (d.comments.length === 0) {
+      return <Box flexDirection="column" gap={1}>{goal}<Text dimColor>Ingen kommentarer i utkastet.</Text></Box>
     }
 
     return (
       <Box flexDirection="column" gap={1}>
+        {goal}
         <Text dimColor>Trykk på en kommentar for å ta den med eller hoppe over den.</Text>
         {d.comments.map((c, i) => (
           <Button key={`comment-${i + 1}`} onPress={() => edit($, d.id, ['--skip', String(i + 1)])}>
