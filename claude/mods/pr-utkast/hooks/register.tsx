@@ -11,8 +11,8 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Draft, Pr } from '../types'
 
-// the tags decline what the one-PR version stored, which outlives a reload
-const prs = atom({ plugin: 'pr-utkast', key: 'prs' } as const, [], { shape: 'prs-1' })
+// the tags decline what earlier versions stored, which outlives a reload (prs-2: a single PR has its repo)
+const prs = atom({ plugin: 'pr-utkast', key: 'prs' } as const, [], { shape: 'prs-2' })
 const drafts = atom({ plugin: 'pr-utkast', key: 'drafts' } as const, [], { shape: 'drafts-2' })
 const confirming = atom({ plugin: 'pr-utkast', key: 'confirming' } as const, null)
 const paneFor = atom({ plugin: 'pr-utkast', key: 'paneFor' } as const, null)
@@ -43,8 +43,10 @@ async function find($: EngineInterface): Promise<Pr[]> {
     return manifest.prs
   } catch {
     const found = FLEET_DRAFT.exec(cwd)
+    // fleet's worktrees sit in the clone: <clone>/.claude/worktrees/fleet-pr-<id>-…
+    const clone = /([^/]+)\/\.claude\/worktrees\//.exec(cwd)
 
-    return found ? [{ id: Number(found[1]), repo: '' }] : []
+    return found ? [{ id: Number(found[1]), repo: clone?.[1] ?? '' }] : []
   }
 }
 

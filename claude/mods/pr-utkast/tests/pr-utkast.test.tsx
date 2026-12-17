@@ -49,3 +49,15 @@ test('a group: one row per PR, the vote steps on', async ($, on) => {
   expect(ran).toContainEqual(['wr', 'open', '8505'])
 
 })
+
+test('one PR in fleet\'s worktree: its repo is the clone\'s name', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'x' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/r/visense-core/.claude/worktrees/fleet-pr-8503-review' }))
+  on('fs.read', () => { throw new Error('no manifest') })
+  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify(LINE('approve')), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  await $.session.start({ cwd: '/r', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /8503/ }))?.text).toContain('!8503 visense-core')
+  await ui.unmount()
+})
