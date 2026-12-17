@@ -467,11 +467,15 @@ class Mine:
                 + [f"{n} {'avviste' if v == -10 else 'venter på endringer'}" for n, v in self.votes]
                 + ([f"{self.threads} aktive kommentartråder"] if self.threads else []))
 
+    def fix(self, svar):
+        """/fix-pr (claude/skills/fix-pr) for what blocks it now, handling the threads per svar."""
+        todo = "; ".join(self.todo) or "ingenting åpenbart blokkerer — sjekk bygg og kommentarer likevel"
+        return f"/fix-pr {self.id} {self.url} {self.source} → {self.target} — {todo}. svar: {svar}"
+
     @property
     def prompt(self):
-        """My own start of a fix: /fix-pr (claude/skills/fix-pr) answering in the threads itself."""
-        todo = "; ".join(self.todo) or "ingenting åpenbart blokkerer — sjekk bygg og kommentarer likevel"
-        return f"/fix-pr {self.id} {self.url} {self.source} → {self.target} — {todo}. svar: direkte"
+        """My own start of a fix: the answers to the threads as a draft I post (`wr post`), like autopilot's."""
+        return self.fix(answer(self) if self.waiting else "utkast")
 
 
 def detail(m):
@@ -1166,17 +1170,34 @@ def where_review(r):
 
 
 def where_fix(m):
-    """(cwd, worktree) for fixing my PR: the checkout that already has its source branch,
-    else a new worktree fleet-pr-<id>-fix in the repo's clone.
-    (None, None) without a clone."""
+    """(cwd, None) for fixing my PR: a linked worktree on its source branch. The one that already has
+    the branch, when it's clean; else fleet makes <clone>/.claude/worktrees/fleet-pr-<id>-fix on the
+    branch itself (not claude -w, whose own branch would be left behind), with the clone's .env* files.
+    Never the main checkout, nor a worktree with uncommitted changes: those may be my work in progress,
+    so RuntimeError. (None, None) without a clone."""
     main = clones().get((m.project.lower(), m.repo.lower()))
     if not main:
         return None, None
-    for e in wf.sh("git", "-C", main, "worktree", "list", "--porcelain").split("\n\n"):
+    for n, e in enumerate(wf.sh("git", "-C", main, "worktree", "list", "--porcelain").split("\n\n")):
         f = dict(l.split(" ", 1) for l in e.splitlines() if " " in l)
-        if f.get("branch") == f"refs/heads/{m.source}" and os.path.isdir(f.get("worktree", "")):
-            return f["worktree"], None
-    return main, f"fleet-pr-{m.id}-fix"
+        path = f.get("worktree", "")
+        if f.get("branch") != f"refs/heads/{m.source}" or not os.path.isdir(path):
+            continue
+        if n == 0:
+            raise RuntimeError(f"{m.source} er sjekket ut i hovedcheckouten {short(path)}")
+        env = {f"?? {rel}" for rel in env_files(main)}  # copied in from the clone, not work
+        if [l for l in wf.sh("git", "-C", path, "status", "--porcelain").splitlines() if l not in env]:
+            raise RuntimeError(f"ucommittede endringer i {short(path)}")
+        return path, None
+    tree = os.path.join(main, ".claude", "worktrees", f"fleet-pr-{m.id}-fix")
+    if os.path.exists(tree):
+        raise RuntimeError(f"{short(tree)} finnes, men er ikke på {m.source}")
+    for cmd in (["fetch", "-q", "origin", m.source], ["worktree", "add", "-q", tree, m.source]):
+        r = subprocess.run(["git", "-C", main] + cmd, capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError(f"git {cmd[0]}: {(r.stderr.strip().splitlines() or ['feilet'])[-1]}")
+    copy_env(main, tree)
+    return tree, None
 
 
 def plan(x, prompt=None, role=None):
@@ -1291,7 +1312,8 @@ def starts(x):
     if isinstance(x, Group):
         return group_starts(x)
     if isinstance(x, Mine):
-        return [(f"fiks: {'; '.join(x.todo) or 'sjekk bygg og kommentarer'}", x, None, None),
+        return [(f"fiks: {'; '.join(x.todo) or 'sjekk bygg og kommentarer'} · svar som utkast", x, None, None),
+                ("fiks og svar direkte i trådene (ikke utkast)", x, None, x.fix("direkte")),
                 (f"/code-review {x.source} mot {x.target}", x, "code-review",
                  f"/code-review PR !{x.id} ({x.url}): endringene på {x.source} mot {x.target}, "
                  f"merge-base som fast punkt. Rapporter funn, ikke endre koden."),
@@ -1535,9 +1557,7 @@ class Auto:
             last, head = pushed_since(x)
             return (f"/rereview-pr {x.id} «{x.title}» av {x.who} ({x.url}), {x.source} → {x.target}, "
                     f"sist {last} → nå {head}")
-        return (f"/review-pr {x.id} «{x.title}» av {x.who} ({x.url}). Du står i et nytt worktree: kjør "
-                f"`git fetch origin {x.source} {x.target}` og `git checkout --detach origin/{x.source}` og review "
-                f"her. Finnes ingen spec, hopp over Spec-aksen — ikke spør. Ikke push.")
+        return f"/review-pr {x.id} «{x.title}» av {x.who} ({x.url}), {x.source} → {x.target}, fleet"
 
 
 def untriaged(w):
@@ -1948,34 +1968,20 @@ def group_dir(auto):
 
 
 def group_prompt(auto):
+    """/review-group (claude/skills/review-group): the item, then one «; »-separated entry per PR with
+    where its worktree goes (or «ingen klone»), and on a new round the commits since I posted."""
     g, again = auto.x, auto.role == "rereview"
-    name, lines = agent_name(auto), []
+    name, parts = agent_name(auto), []
     for r in g.prs:
         clone = clones().get((r.project.lower(), r.repo.lower()))
-        if not clone:
-            lines.append(f"- !{r.id} {r.repo} «{r.title}», {r.source} → {r.target} ({r.url}): ingen lokal klone, "
-                         f"les endringene i ADO")
-            continue
-        tree = os.path.join(clone, ".claude", "worktrees", name)
-        line = (f"- !{r.id} {r.repo} «{r.title}», {r.source} → {r.target} ({r.url}): `git -C {clone} fetch origin "
-                f"{r.source} {r.target}`, så `git -C {clone} worktree add --detach {tree} origin/{r.source}` (finnes "
-                f"det: `git -C {tree} checkout --detach origin/{r.source}`)")
+        part = f"!{r.id} {r.repo} «{r.title}» {r.source} → {r.target} ({r.url}) "
+        part += f"i {os.path.join(clone, '.claude', 'worktrees', name)}" if clone else "ingen klone"
         since = pushed_since(r) if again else None
         if since:
-            line += (f". Ny runde: forfatteren har pushet siden jeg postet ({since[0][:10]} → {since[1][:10]}); se "
-                     f"`git -C {tree} diff {since[0]}..origin/{r.source}` og `wr threads {r.id}`")
-        lines.append(line)
-    rounds = (" For PR-ene med ny runde: avgjør for hver av mine aktive tråder om den er løst i koden eller besvart "
-              "godt nok, og bruk resolve, replies og comments bare for nye funn." if again else "")
-    return (f"PR-ene under er av {g.who}, hører til #{g.id} «{g.title}» ({g.url}) og reviewes samlet"
-            f"{' som en ny runde' if again else ''}. Lag et worktree per PR:\n" + "\n".join(lines) +
-            f"\n\nSpec er #{g.id} og work itemene PR-ene lenker (`wi show <id>`). Kjør /code-review for hver PR i "
-            f"sitt worktree med origin/<target> som fast punkt. Se særlig på at PR-ene passer sammen: kontrakter og "
-            f"felt på tvers av repoene, at begge sider er endret der de må, og rekkefølgen de må deployes i.{rounds} "
-            f"Skriv så ett utkast per PR etter `wr draft <pr> --format`; et funn i samspillet skrives i PR-en der det "
-            f"må fikses; goal er hva #{g.id} og den PR-en skal løse. Rapporter kort her — først hva #{g.id} skal løse, "
-            f"hva hver PR bidrar med og om de sammen løser det (ja/delvis/nei), så funnene — og still spørsmålene. Ikke post, ikke stem, ikke push: jeg poster med "
-            f"`wr post <pr>`.")
+            part += f", sist {since[0]} → nå {since[1]}"
+        parts.append(part)
+    return (f"/review-group {g.id} «{g.title}» ({g.url}) av {g.who}{', ny runde' if again else ''}: "
+            + "; ".join(parts))
 
 
 def pushed_since(r):
