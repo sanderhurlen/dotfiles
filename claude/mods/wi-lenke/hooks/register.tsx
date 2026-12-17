@@ -143,25 +143,32 @@ export const register: Register = on => {
     const { Box, Button, Text } = $.ui.resolve(e)
     const pr = now.prs[0]
 
+    // one row: the titles shrink and end in …, the short buttons keep their width
     return (
       <Box gap={1}>
-        <Text>
-          🎫 <Text color="cyan">#{now.id}</Text> {now.title || <Text dimColor>(fant ikke tittelen)</Text>}
-        </Text>
-        <Button key="open" label="åpne" hotkey="o" onPress={() => open($, now.url)} />
-        {now.parent ? (
-          <Button key="parent" hotkey="u" onPress={() => open($, now.parent?.url ?? '')}>
-            <Text dimColor>← #{now.parent.id} {now.parent.title}</Text>
+        <Box flexShrink={1} flexGrow={1}>
+          <Text wrap="truncate-end">
+            🎫 <Text color="cyan">#{now.id}</Text> {now.title || <Text dimColor>(fant ikke tittelen)</Text>}
+            {now.parent ? <Text dimColor>  ← #{now.parent.id} {now.parent.title}</Text> : null}
+          </Text>
+        </Box>
+        <Box flexShrink={0} gap={1}>
+          {pr ? (
+            <Button key="pr" hotkey={now.isPrTree ? undefined : 'p'} onPress={() => open($, pr.url)}>
+              <Text color={pr.status === 'active' ? 'green' : undefined} dimColor={pr.status !== 'active'}>
+                !{pr.id}{pr.status === 'completed' ? ' ✓' : ''}{now.prs.length > 1 ? ` +${now.prs.length - 1}` : ''}
+              </Text>
+            </Button>
+          ) : null}
+          {now.parent ? (
+            <Button key="parent" hotkey="u" onPress={() => open($, now.parent?.url ?? '')}>
+              <Text dimColor>↑#{now.parent.id}</Text>
+            </Button>
+          ) : null}
+          <Button key="open" hotkey="o" onPress={() => open($, now.url)}>
+            <Text dimColor>åpne</Text>
           </Button>
-        ) : null}
-        {pr ? (
-          <Button key="pr" hotkey={now.isPrTree ? undefined : 'p'} onPress={() => open($, pr.url)}>
-            <Text color={pr.status === 'active' ? 'green' : undefined} dimColor={pr.status !== 'active'}>
-              !{pr.id}{pr.status === 'completed' ? ' ✓' : ''}
-            </Text>
-            {now.prs.length > 1 ? <Text dimColor> +{now.prs.length - 1}</Text> : null}
-          </Button>
-        ) : null}
+        </Box>
       </Box>
     )
   })
