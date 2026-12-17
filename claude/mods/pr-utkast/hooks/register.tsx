@@ -16,6 +16,7 @@ const prs = atom({ plugin: 'pr-utkast', key: 'prs' } as const, [], { shape: 'prs
 const drafts = atom({ plugin: 'pr-utkast', key: 'drafts' } as const, [], { shape: 'drafts-1' })
 const confirming = atom({ plugin: 'pr-utkast', key: 'confirming' } as const, null)
 const paneFor = atom({ plugin: 'pr-utkast', key: 'paneFor' } as const, null)
+const expanded = atom({ plugin: 'pr-utkast', key: 'expanded' } as const, null) // the PR whose goal shows whole
 
 const PANE = 'pr-utkast'
 const FLEET_DRAFT = /fleet-pr-(\d+)-(?:(?:re)?review|fix)/
@@ -152,10 +153,11 @@ export const register: Register = on => {
     const { Box, Button, Text } = $.ui.resolve(e)
     const asking = await read($, confirming)
     const isOne = list.length === 1 // hotkeys only where they can't clash
+    const open = await read($, expanded)
 
     // two rows per PR: the draft's line and its buttons, then what it should solve; both end in …
     // where the band is too narrow, so a group stays as short as one PR. The vote is one button
-    // that steps through VOTES. The whole goal and comments are in the pane and /utkast.
+    // that steps through VOTES. A press on «skal løse» (l) shows it whole; it's also atop the comments pane.
     return (
       <Box flexDirection="column">
         {list.map(d => {
@@ -216,7 +218,17 @@ export const register: Register = on => {
                   </Button>
                 </Box>
               </Box>
-              {d.goal ? <Text dimColor wrap="truncate-end">   skal løse: {d.goal}</Text> : null}
+              {d.goal ? (
+                <Button
+                  key={`goal-${d.id}`}
+                  hotkey={isOne ? 'l' : undefined}
+                  onPress={() => update($, expanded, id => (id === d.id ? null : d.id))}
+                >
+                  <Text dimColor wrap={open === d.id ? 'wrap' : 'truncate-end'}>
+                    {open === d.id ? '▾' : '▸'} skal løse: {d.goal}
+                  </Text>
+                </Button>
+              ) : null}
             </Box>
           )
         })}

@@ -39,4 +39,12 @@ test('a group: two rows per PR, the vote steps on', async ($, on) => {
   await ui.press({ key: 'vote-8503' })
   await ui.unmount()
   expect(ran).toContainEqual(['wr', 'draft', '8503', '--vote', 'wait'])
+
+  const shown = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await shown.find({ type: 'Text', text: /skal løse/ }))?.text).toContain('▸')
+  await shown.press({ key: 'goal-8503' })
+  await shown.unmount()
+  const open = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await open.find({ type: 'Text', text: /▾ skal løse/ }))?.text).toContain('basestasjoner')
+  await open.unmount()
 })
