@@ -183,6 +183,7 @@ _bins_fleet() {
     'wi:act on a work item\: state <State> (none\: list states), sprint \[next|prev\], take (assign me again)'
     'code:open VS Code in a work item'\''s worktree, copying .env* from the main checkout'
     'clean:remove worktrees of Done work items and gone PRs where nothing can be lost'
+    'branches:list local branches that are done with (claude -w branches, remote gone); -d deletes them'
     'help:forklaring (norsk)'
   )
   if (( CURRENT == 2 )); then
@@ -200,6 +201,7 @@ _bins_fleet() {
     (wi) _arguments '1:id:_bins_items' '2:action:(state sprint take)' '*:value: ' ;;
     (code) _arguments '1:id:_bins_items' '-n[which worktree, when there are several]:n: ' ;;
     (clean) _arguments '(-n --dry-run)'{-n,--dry-run}'[only list what would go and what'\''s in the way]' '--force[remove this one anyway (uncommitted changes are lost)]:WORKTREE: ' ;;
+    (branches) _arguments '(-d --delete)'{-d,--delete}'[delete them, after \[y/N\]]' ;;
     (help) ;;
   esac
 }

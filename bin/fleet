@@ -20,6 +20,7 @@
 #   fleet review 6966        background agent reviewing a PR: /review-pr → draft (`wr draft`)
 #   fleet fix 7012           background agent fixing my PR: conflicts, failing build, review comments
 #   fleet prune [-n]         remove finished fleet agents whose item/PR is gone from the list
+#   fleet branches [-d]      list local branches done with (claude -w, remote gone); -d deletes after [y/N]
 #   fleet code 9006          VS Code in the item's worktree, .env* copied from the main checkout
 #   fleet clean [-n]         remove worktrees of Done work items and gone PRs where nothing can be lost
 #   fleet help               explained (Norwegian)
@@ -672,13 +673,32 @@ def stale(os_):
     return [o for o, kind, i in named if kind == "pr" or (i in wf._cache and wf._cache[i].done)]
 
 
+READS = ("review", "rereview", "explain", "test", "code-review")  # PR roles whose worktree holds nothing to keep
+
+
+def role_of(name):
+    """The role in a fleet agent's or worktree's name (fleet-pr-8077-review → review), or None."""
+    m = NAME.fullmatch(canon(os.path.basename(name or "")))
+    return m.group(3) if m else None
+
+
+def rm_session(sid, discard=False):
+    """`claude rm` a session. It keeps a worktree with unpushed commits and says how to discard them;
+    discard: do that (a reading agent's commits — merges of the target for the review — are nothing to keep)."""
+    r = subprocess.run(["claude", "rm", sid], capture_output=True, text=True)
+    out = (r.stderr or r.stdout).strip()
+    if r.returncode and discard and (m := re.search(r"--discard-unpushed (\S+)", out)):
+        r = subprocess.run(["claude", "rm", sid, "--discard-unpushed", m.group(1)], capture_output=True, text=True)
+        out = (r.stderr or r.stdout).strip()
+    return r, out
+
+
 def end(o):
     """Stop (if running) and delete an orphan's session. `claude rm` keeps a worktree
-    with unpushed work and says so."""
+    with unpushed work and says so — except a reading agent's (READS), whose commits go too."""
     if not o.finished:
         subprocess.run(["claude", "stop", o.sid], capture_output=True)
-    r = subprocess.run(["claude", "rm", o.sid], capture_output=True, text=True)
-    out = (r.stderr or r.stdout).strip()
+    r, out = rm_session(o.sid, role_of(o.name) in READS)
     if r.returncode:
         raise RuntimeError(f"{o.name}: {out.splitlines()[-1] if out else f'claude rm feilet ({r.returncode})'}")
     return f"✓ fjernet {o.name} ({o.sid})" + (f" · {out.splitlines()[-1][:80]}" if out else "")
@@ -937,6 +957,7 @@ class Tree:
     def __init__(self, main, path, branch, head, locked, ids, pr=None):
         self.main, self.path, self.branch, self.head, self.locked, self.ids = main, path, branch, head, locked, ids
         self.pr = pr
+        self.role = role_of(path) if pr else None  # fleet-pr-<id>-<role>
 
 
 def trees():
@@ -1017,15 +1038,92 @@ def inside(path, tree):
 
 def merged_pr(t):
     """The completed PR whose last source commit is this worktree's HEAD, or None."""
+    return completed_pr(t.main, t.branch, t.head)
+
+
+def completed_pr(main, branch, head):
+    """The completed PR from branch whose last source commit is head, or None (also outside Azure DevOps)."""
     m = re.search(r"dev\.azure\.com/[^/]+/([^/]+)/_git/([^/]+?)/?$",
-                  wf.sh("git", "-C", t.main, "remote", "get-url", "origin"))
-    if not m or not t.branch:
+                  wf.sh("git", "-C", main, "remote", "get-url", "origin"))
+    if not m or not branch:
         return None
     proj, repo_ = urllib.parse.unquote(m.group(1)), urllib.parse.unquote(m.group(2))
-    q = urllib.parse.urlencode({"searchCriteria.sourceRefName": f"refs/heads/{t.branch}",
+    q = urllib.parse.urlencode({"searchCriteria.sourceRefName": f"refs/heads/{branch}",
                                 "searchCriteria.status": "completed", "$top": 20})
     prs = rest(f"git/repositories/{urllib.parse.quote(repo_)}/pullrequests?{q}", project=proj)["value"]
-    return next((p for p in prs if (p.get("lastMergeSourceCommit") or {}).get("commitId") == t.head), None)
+    return next((p for p in prs if (p.get("lastMergeSourceCommit") or {}).get("commitId") == head), None)
+
+
+class Branch:
+    """A local branch that's done with, or (keep) one that looks it but holds something: why says which."""
+    def __init__(self, main, name, why, keep=False):
+        self.main, self.name, self.why, self.keep = main, name, why, keep
+
+
+def checkouts():
+    """Paths of the git clones one dir down in ROOTS, Azure DevOps or not."""
+    return [d for root in ROOTS for n in (sorted(os.listdir(root)) if os.path.isdir(root) else [])
+            if os.path.isdir(os.path.join(d := os.path.join(root, n), ".git"))]
+
+
+def done_branches(main):
+    """Branches of a clone that are done with, and those that look it but hold work (keep). Never one
+    checked out in a worktree, nor main/master/the default. Done: a `claude -w` branch (worktree-fleet-…)
+    whose worktree is gone, when it's a reading agent's (READS) or everything on it is on the remote; and
+    a branch whose remote branch is gone ([gone]), when everything on it is on the remote or a completed
+    PR merged its tip (squash)."""
+    out = []
+    out_ = wf.sh("git", "-C", main, "worktree", "list", "--porcelain")
+    used = {l.removeprefix("branch refs/heads/") for l in out_.splitlines() if l.startswith("branch ")}
+    default = wf.sh("git", "-C", main, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").removeprefix("origin/")
+    refs = wf.sh("git", "-C", main, "for-each-ref", "--format=%(refname:short)\t%(upstream:track)\t%(objectname)",
+                 "refs/heads")
+    for line in refs.splitlines():
+        name, track, head = (line.split("\t") + ["", ""])[:3]
+        if name in used or name in ("main", "master", default):
+            continue
+        claude_w = name.startswith("worktree-fleet-")
+        if not claude_w and track != "[gone]":
+            continue
+        local = wf.sh("git", "-C", main, "rev-list", "--count", name, "--not", "--remotes") or "0"
+        if claude_w:
+            if role_of(name.removeprefix("worktree-")) in READS or local == "0":
+                out.append(Branch(main, name, "claude -w-branch, worktreet er borte"))
+            else:
+                out.append(Branch(main, name, f"claude -w-branch med {local} commits bare her", True))
+        elif local == "0":
+            out.append(Branch(main, name, "remote-branchen er borte, alt ligger på remote"))
+        elif pr := completed_pr(main, name, head):
+            out.append(Branch(main, name, f"PR !{pr['pullRequestId']} er fullført"))
+        else:
+            out.append(Branch(main, name, f"remote-branchen er borte, {local} commits bare her", True))
+    return out
+
+
+def cmd_branches(a):
+    with concurrent.futures.ThreadPoolExecutor(8) as ex:
+        found = [b for bs in ex.map(done_branches, checkouts()) for b in bs]
+    gone = [b for b in found if not b.keep]
+    for main in dict.fromkeys(b.main for b in found):
+        print(bold(os.path.basename(main)))
+        for b in found:
+            if b.main == main:
+                print(f"  {yellow(b.name) if b.keep else b.name}  " + (yellow(f"— beholdes: {b.why}") if b.keep else dim(b.why)))
+    if not gone:
+        return print(dim("ingen ferdige brancher"))
+    print(f"\n{len(gone)} kan slettes, {len(found) - len(gone)} beholdes")
+    if not a.delete:
+        return print(dim("fleet branches -d sletter dem"))
+    while (ans := input(f"[y/N] Slett {len(gone)} brancher? ").strip().lower()) not in ("y", "n", ""):
+        pass
+    if ans != "y":
+        return
+    for b in gone:
+        r = subprocess.run(["git", "-C", b.main, "branch", "-D", b.name], capture_output=True, text=True)
+        line = f"🧹 {os.path.basename(b.main)}: branch {b.name} ({b.why})" if not r.returncode else \
+            f"✗ {os.path.basename(b.main)}: {b.name}: {r.stderr.strip()[:80]}"
+        log(line)
+        print(red(line) if r.returncode else green(line))
 
 
 def check(t, others, raw):
@@ -1044,6 +1142,8 @@ def check(t, others, raw):
         pid = re.search(r"pid (\d+)", t.locked)
         if not pid or alive(int(pid.group(1))):
             reasons.append(f"låst ({t.locked[:40]})")
+    if t.role in READS:  # a reading agent's tree: its changes and commits are nothing to keep
+        return reasons, None
     if wf.sh("git", "-C", t.path, "status", "--porcelain"):
         reasons.append("ulagrede endringer")
     pr = merged_pr(t)
@@ -1079,7 +1179,29 @@ def listed_prs(prs):
                                                  if (p.get("createdBy") or {}).get("id") == my_id}
 
 
+_failed = None  # {✗ line: unix time it was last logged}
+
+
 def log(line):
+    """Append to LOG. A failure (✗) already logged the last day isn't repeated: cleanup retries at every refresh."""
+    global _failed
+    if line.startswith("✗"):
+        if _failed is None:
+            _failed = {}
+            try:
+                with open(LOG) as f:
+                    for l in f.readlines()[-2000:]:
+                        at, _, text = l.rstrip("\n").partition("  ")
+                        if text.startswith("✗"):
+                            try:
+                                _failed[text] = datetime.datetime.fromisoformat(at).timestamp()
+                            except ValueError:
+                                pass
+            except OSError:
+                pass
+        if time.time() - _failed.get(line, 0) < 86400:
+            return
+        _failed[line] = time.time()
     os.makedirs(OUT, exist_ok=True)
     with open(LOG, "a") as f:
         f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')}  {line}\n")
@@ -1093,20 +1215,22 @@ def remove(c, raw, force=False):
         if inside(a.get("cwd", ""), t.path):
             if a.get("state") != "done":
                 subprocess.run(["claude", "stop", a["id"]], capture_output=True)
-            subprocess.run(["claude", "rm", a["id"]], capture_output=True)
+            rm_session(a["id"], t.role in READS)
             done.append(f"session {a.get('name') or a['id']}")
     if os.path.isdir(t.path):
         pid = re.search(r"pid (\d+)", t.locked or "")
         if t.locked and (force or (pid and not alive(int(pid.group(1))))):  # Claude's lock outlives its session
             wf.sh("git", "-C", t.main, "worktree", "unlock", t.path)
-        r = subprocess.run(["git", "-C", t.main, "worktree", "remove"] + (["--force"] if force else []) + [t.path],
+        r = subprocess.run(["git", "-C", t.main, "worktree", "remove"]
+                           + (["--force"] if force or t.role in READS else []) + [t.path],
                            capture_output=True, text=True)
         if r.returncode:
             line = f"✗ {short(t.path)}: {r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'git feilet'}"
             log(line)
             return line
     done.insert(0, "worktree")
-    if t.branch and c.pr and t.branch not in ("main", "master"):
+    # the branch `claude -w` made for the agent is only the worktree's; a work branch goes when a completed PR merged it
+    if t.branch and (c.pr or t.branch.startswith("worktree-fleet-")) and t.branch not in ("main", "master"):
         if subprocess.run(["git", "-C", t.main, "branch", "-D", t.branch], capture_output=True).returncode == 0:
             done.append(f"branch {t.branch}")
     line = f"🧹 {c.label} → fjernet {', '.join(done)} ({short(t.path)})"
@@ -3465,6 +3589,7 @@ GUIDE = """\
   fleet review <id> [-n]    bakgrunnsagent som reviewer en PR
   fleet fix <id> [-n]       bakgrunnsagent som fikser min PR: konflikter, bygg, review-kommentarer
   fleet prune [-n]          fjern ferdige foreldreløse agenter (claude rm; kjørende listes bare)
+  fleet branches [-d]       ferdige lokale brancher i klonene; -d sletter etter [y/N]
   fleet prune --id <id>     fjern én (stoppes først om den kjører)
   fleet pr <id> approve|auto|complete|abandon
                             godkjenn · sett auto-complete · fullfør nå (feiler om noe blokkerer) · forlat
@@ -3579,6 +3704,12 @@ GUIDE = """\
   Review-PR-er som fortsatt er i lista, men avklart (jeg har postet eller stemt, og ikke noe utkast
   venter): ferdige agenter og PR-worktrees fjernes likt etter {grace} t urørt — men bare når ingenting
   står i veien; ellers blir de stående, uten å listes. Ny push → «ny runde» starter en fersk agent.
+  Lesende agenter (review, rereview, explain, test, code-review) lager ingenting som skal tas vare på: worktreet
+  deres fjernes selv med ulagrede endringer eller commits, og `claude rm` forkaster dem. Branchen `claude -w`
+  laget (worktree-fleet-…) går sammen med worktreet. Et worktree Claude låste for en økt som er død, låses opp.
+  Samme feil logges én gang i døgnet.
+  {d}fleet branches{r} lister lokale brancher som er ferdige (worktree-fleet-… uten worktree; remote borte og alt
+  på remote eller PR-en fullført) — {d}-d{r} sletter dem etter [y/N]. Brancher med commits bare her beholdes.
   Foreldreløse agenter som er ferdige (done/failed) fjernes også ({d}claude rm{r}) når PR-en er borte
   eller work itemet er Done, og transkriptet har stått urørt {grace} t. Kjørende og ⏸ røres ikke.
   Det som står i veien listes under «Foreldreløst» med grunnen; enter/m → f rydd likevel.
@@ -3667,6 +3798,10 @@ def main():
     s.add_argument("-n", "--dry-run", action="store_true", help="only list what would go and what's in the way")
     s.add_argument("--force", metavar="WORKTREE", help="remove this one anyway (uncommitted changes are lost)")
     s.set_defaults(fn=cmd_clean)
+
+    s = sub.add_parser("branches", help="list local branches that are done with (claude -w branches, remote gone); -d deletes them")
+    s.add_argument("-d", "--delete", action="store_true", help="delete them, after [y/N]")
+    s.set_defaults(fn=cmd_branches)
 
     s = sub.add_parser("help", help="forklaring (norsk)")
     s.set_defaults(fn=cmd_help)

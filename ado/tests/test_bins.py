@@ -544,3 +544,43 @@ def test_fleet_fixes_in_a_worktree_on_the_source_branch_never_in_the_main_checko
     git(clone, "switch", "-q", "feat/a")
     with pytest.raises(RuntimeError, match="hovedcheckouten"):
         fleet.where_fix(m)
+
+
+def test_fleet_done_branches_and_reading_roles(tmp_path, monkeypatch):
+    """Branches done with: a claude -w branch whose worktree is gone, a branch whose remote is gone with
+    everything on the remote; one with commits only here is kept. Repeated cleanup failures log once a day."""
+    import os
+    import subprocess
+    from ado import load
+    fleet = load("fleet")
+    env = {**os.environ, "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@b", "GIT_COMMITTER_NAME": "a",
+           "GIT_COMMITTER_EMAIL": "a@b"}
+    g = lambda d, *a: subprocess.run(["git", "-C", str(d), *a], check=True, env=env, capture_output=True)
+    origin, main = tmp_path / "origin.git", tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    subprocess.run(["git", "clone", "-q", str(origin), str(main)], check=True, capture_output=True)
+    g(main, "commit", "-q", "--allow-empty", "-m", "i")
+    g(main, "push", "-q", "-u", "origin", "main")
+    for b in ("feat/1-done", "feat/2-wip"):
+        g(main, "switch", "-q", "-c", b)
+        if b == "feat/2-wip":
+            g(main, "push", "-q", "-u", "origin", b)
+            g(main, "commit", "-q", "--allow-empty", "-m", "local")
+        else:
+            g(main, "push", "-q", "-u", "origin", b)
+        g(main, "switch", "-q", "main")
+        g(origin, "branch", "-D", b)
+    g(main, "fetch", "-q", "--prune")
+    g(main, "branch", "worktree-fleet-pr-9-review")
+    g(main, "branch", "keep-me")
+    monkeypatch.setattr(fleet, "completed_pr", lambda *a: None)
+    got = {b.name: b.keep for b in fleet.done_branches(str(main))}
+    assert got == {"feat/1-done": False, "feat/2-wip": True, "worktree-fleet-pr-9-review": False}
+    assert fleet.role_of("/x/.claude/worktrees/fleet-pr-8077-review") == "review" and fleet.role_of("fleet-pr-1-fix") == "fix"
+    monkeypatch.setattr(fleet, "LOG", str(tmp_path / "cleanup.log"))
+    monkeypatch.setattr(fleet, "OUT", str(tmp_path))
+    monkeypatch.setattr(fleet, "_failed", None)
+    for _ in range(3):
+        fleet.log("✗ ~/x: låst")
+    fleet.log("🧹 fjernet")
+    assert len((tmp_path / "cleanup.log").read_text().splitlines()) == 2
