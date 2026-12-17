@@ -1,0 +1,6 @@
+{
+  "name": "wi-lenke",
+  "version": "0.1.0",
+  "description": "Work itemet økta jobber på, over prompten: 🎫 #id tittel, o åpner; /wi <id> velger",
+  "types": "./types/index.d.ts"
+}

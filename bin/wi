@@ -23,6 +23,7 @@
 #   wi set 8700 -s done -g x state, assignee, tags (+-g/-G), parent, blockers, fields
 #   wi comment 8700 "tekst"  comment; text or HTML, - reads stdin
 #   wi open 8700             open in browser
+#   wi title 8700            just the title
 #   wi help                  explained (Norwegian)
 #
 # Deterministic: same filters, same WIQL, same order (state, then id).
@@ -888,6 +889,10 @@ def cmd_open(a):
     subprocess.run(["open", wf.get(a.id).url])
 
 
+def cmd_title(a):
+    print(wf.get(a.id).title)
+
+
 GUIDE = """\
 {b}wi — work items i Azure DevOps fra terminalen{r}
 
@@ -916,6 +921,7 @@ GUIDE = """\
                           · -d beskrivelse · -f Felt=verdi · --title · -c kommentar
   wi comment <id> <tekst> kommentar; - leser stdin
   wi open <id>            åpne i nettleser
+  wi title <id>           bare tittelen
   wi help [kommando]      denne teksten, eller flaggene til én kommando
 
 {b}FILTRE{r}  {d}(ls, mine, sprint, q){r}
@@ -1057,6 +1063,10 @@ def main():
     s = sub.add_parser("open", help="open in browser")
     s.add_argument("id", type=int)
     s.set_defaults(fn=cmd_open)
+
+    s = sub.add_parser("title", help="just the title (claude/mods/wi-lenke)")
+    s.add_argument("id", type=int)
+    s.set_defaults(fn=cmd_title)
 
     s = sub.add_parser("help", help="forklaring av kommandoer og filtre")
     s.add_argument("topic", nargs="?")

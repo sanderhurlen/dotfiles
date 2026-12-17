@@ -1,6 +1,6 @@
 {
   "env": {
-    "CLAUDE_CODE_PLUGIN_DIRS": "~/.dotfiles/claude/mods/pr-utkast"
+    "CLAUDE_CODE_PLUGIN_DIRS": "~/.dotfiles/claude/mods/pr-utkast:~/.dotfiles/claude/mods/wi-lenke"
   },
   "permissions": {
     "deny": [
