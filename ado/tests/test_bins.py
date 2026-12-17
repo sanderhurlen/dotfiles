@@ -300,6 +300,43 @@ def test_fleet_autopilot_takes_over_from_a_manual_agent_left_before_the_event(tm
     assert started == [("Build feiler", "fleet-pr-7")]
 
 
+def test_fleet_go_session_that_made_my_pr_fixes_it(tmp_path, monkeypatch):
+    """A PR made by a work item's go session is fixed by resuming that session, in its checkout,
+    while it stands on the source branch; autopilot waits while it still works."""
+    import subprocess
+    import time
+    from ado import load
+    fleet = load("fleet")
+    tree = tmp_path / "tree"
+    subprocess.run(["git", "init", "-q", "-b", "feat/9-x", str(tree)], check=True)
+    subprocess.run(["git", "-C", str(tree), "commit", "-q", "--allow-empty", "-m", "i"], check=True,
+                   env={**__import__("os").environ, "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@b",
+                        "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@b"})
+    now = time.time()
+    m = red_pr(fleet, now - 60)
+    m.items, m.source, m.target, m.url = {9}, "feat/9-x", "main", "u"
+    m.threads, m.votes, m.project, m.repo = 0, [], "Demo", "r"
+    raw = [{"name": "fleet-wi-3-9-go", "sessionId": "old", "startedAt": 1, "cwd": "/nowhere", "state": "done"},
+           {"name": "fleet-wi-3-9-go", "sessionId": "sid9", "startedAt": 2, "cwd": str(tree), "state": "done"}]
+    m.go = fleet.go_of(m, raw)
+    assert (m.go.name, m.go.sid, m.go.cwd) == ("fleet-wi-9-go", "sid9", str(tree))
+    m2 = red_pr(fleet, now)
+    m2.items, m2.source = {9}, "annen-branch"
+    assert fleet.go_of(m2, raw) is None  # the checkout moved on: a fix agent of its own
+    cwd, cmd = fleet.plan(fleet.Auto(m, "Build feiler"))
+    assert cwd == str(tree) and cmd[cmd.index("--resume") + 1] == "sid9" and "-n" not in cmd
+    assert cmd[-1].startswith("/fix-pr 7 ")
+    assert fleet.fixer(m) == "fleet-wi-9-go" and ("go", "done") in fleet.owned({"fleet-wi-9-go": "done"}, m)
+    pilot, started = stalled_pilot(fleet, tmp_path, monkeypatch, {})
+    s = fleet.Snapshot(at=now, mine_=[m], agents_={"fleet-wi-9-go": "working"})
+    pilot.tick(s)
+    assert started == []  # the go session still works on the branch
+    s = fleet.Snapshot(at=now, mine_=[m], agents_={"fleet-wi-9-go": "done"})
+    s.quiet = {"fleet-wi-9-go": 3600}
+    pilot.tick(s)
+    assert started == [("Build feiler", "fleet-pr-7")]
+
+
 def test_fleet_autopilot_frees_the_slot_of_a_hung_agent():
     from ado import load
     fleet = load("fleet")
