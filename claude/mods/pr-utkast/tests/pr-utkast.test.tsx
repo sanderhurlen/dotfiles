@@ -30,7 +30,8 @@ test('a group: one row per PR, the vote steps on', async ($, on) => {
   await $.session.start({ cwd: '/g', surface: 'terminal', isInteractive: true })
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...BAND, surface })
-    expect((await ui.find({ type: 'Text', text: /!8503 core/ }))?.text).toContain('approve med forslag')
+    expect((await ui.find({ type: 'Text', text: /!8503 core/ }))?.text).toContain('!8503 core')
+    expect((await ui.find({ type: 'Text', text: /approve med forslag/ }))?.text).toBe('approve med forslag · 7 kommentarer')
     expect(await ui.find({ type: 'Text', text: /skal løse/ })).toBeUndefined()
     expect((await ui.find({ type: 'Text', text: /forslag ▸/ }))?.text).toBe('forslag ▸')
     await ui.unmount()
@@ -38,6 +39,13 @@ test('a group: one row per PR, the vote steps on', async ($, on) => {
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   await ui.press({ key: 'vote-8503' })
   await ui.unmount()
+  const ui2 = async (act: (u: typeof ui) => Promise<unknown>) => {
+    const u = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    await act(u)
+    await u.unmount()
+  }
+  await ui2(ui => ui.press({ key: 'open-8505' }))
   expect(ran).toContainEqual(['wr', 'draft', '8503', '--vote', 'wait'])
+  expect(ran).toContainEqual(['wr', 'open', '8505'])
 
 })

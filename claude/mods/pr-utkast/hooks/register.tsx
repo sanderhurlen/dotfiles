@@ -152,8 +152,8 @@ export const register: Register = on => {
     const asking = await read($, confirming)
     const isOne = list.length === 1 // hotkeys only where they can't clash
 
-    // one row per PR: its name and the draft's line, cut with … where the band is too narrow, then
-    // short buttons. The vote is one button that steps through VOTES.
+    // one row per PR: its name (opens the PR, o), the draft's line cut with … where the band is too
+    // narrow, then short buttons. The vote is one button that steps through VOTES.
     return (
       <Box flexDirection="column">
         {list.map(d => {
@@ -188,8 +188,11 @@ export const register: Register = on => {
 
           return (
             <Box key={`line-${d.id}`} gap={1}>
+              <Button key={`open-${d.id}`} hotkey={isOne ? 'o' : undefined} onPress={() => wr($, ['open', String(d.id)])}>
+                <Text>📝 <Text color="cyan">{name}</Text></Text>
+              </Button>
               <Box flexShrink={1} flexGrow={1}>
-                <Text wrap="truncate-end">📝 <Text color="cyan">{name}</Text> <Text dimColor>{d.line}</Text></Text>
+                <Text dimColor wrap="truncate-end">{d.line}</Text>
               </Box>
               <Box flexShrink={0} gap={1}>
                 <Button
