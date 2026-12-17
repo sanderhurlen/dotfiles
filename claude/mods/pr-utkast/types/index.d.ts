@@ -16,7 +16,6 @@ declare module 'claude-code' {
       drafts: Shaped<Draft[]>
       confirming: number | null
       paneFor: number | null
-      titles: Record<string, string>
     }
   }
 }

@@ -16,7 +16,6 @@ const prs = atom({ plugin: 'pr-utkast', key: 'prs' } as const, [], { shape: 'prs
 const drafts = atom({ plugin: 'pr-utkast', key: 'drafts' } as const, [], { shape: 'drafts-2' })
 const confirming = atom({ plugin: 'pr-utkast', key: 'confirming' } as const, null)
 const paneFor = atom({ plugin: 'pr-utkast', key: 'paneFor' } as const, null)
-const titles = atom({ plugin: 'pr-utkast', key: 'titles' } as const, {}) // {pr id: title}, `wr title`'s, once per PR
 
 const PANE = 'pr-utkast'
 const FLEET_DRAFT = /fleet-pr-(\d+)-(?:(?:re)?review|fix)/
@@ -51,12 +50,6 @@ async function find($: EngineInterface): Promise<Pr[]> {
 
 async function refresh($: EngineInterface) {
   const out: Draft[] = []
-  const known = await read($, titles)
-  const missing = (await read($, prs)).filter(pr => !(String(pr.id) in known))
-  if (missing.length > 0) {
-    const found = await Promise.all(missing.map(async pr => [String(pr.id), (await wr($, ['title', String(pr.id)]))] as const))
-    await update($, titles, t => ({ ...t, ...Object.fromEntries(found.filter(([, r]) => r.isOk).map(([id, r]) => [id, r.text])) }))
-  }
   for (const pr of await read($, prs)) {
     const { isOk, text } = await wr($, ['draft', String(pr.id), '--line'])
     const found = isOk ? (JSON.parse(text) as Line | null) : null
@@ -158,9 +151,8 @@ export const register: Register = on => {
     const { Box, Button, Text } = $.ui.resolve(e)
     const asking = await read($, confirming)
     const isOne = list.length === 1 // hotkeys only where they can't clash
-    const known = await read($, titles)
 
-    // one row per PR: its name and title, cut with … (opens the PR, o), then short buttons; the vote and the comments say
+    // one row per PR: its name (opens the PR, o), then short buttons; the vote and the comments say
     // what the draft's line would. The vote is one button that steps through VOTES.
     return (
       <Box flexDirection="column">
@@ -198,9 +190,7 @@ export const register: Register = on => {
             <Box key={`line-${d.id}`} gap={1}>
               <Box flexShrink={1} flexGrow={1}>
                 <Button key={`open-${d.id}`} hotkey={isOne ? 'o' : undefined} onPress={() => wr($, ['open', String(d.id)])}>
-                  <Text wrap="truncate-end">
-                    📝 <Text color="cyan">{name}</Text> {known[String(d.id)] ?? ''}
-                  </Text>
+                  <Text wrap="truncate-end">📝 <Text color="cyan">{name}</Text></Text>
                 </Button>
               </Box>
               <Box flexShrink={0} gap={1}>
