@@ -16,6 +16,7 @@
 #   wr complete 6943         complete now if policies pass, else set auto-complete
 #   wr abandon 6943          abandon
 #   wr open 6943             open in browser
+#   wr title 6943            just the title
 #   wr draft 6943            a review agent's draft (comments + vote); --format for the agent
 #   wr post 6943             post the draft: a thread per comment, inline at file:line, then my vote
 #   wr threads 6943 [-m]     the PR's threads: status, file:line, every comment (-m mine only)
@@ -754,6 +755,10 @@ def cmd_open(a):
     subprocess.run(["open", guard(find, a.id).url])
 
 
+def cmd_title(a):
+    print(guard(find, a.id).title)
+
+
 def cmd_draft(a):
     if a.path:
         return print(draft_path(a.id))
@@ -800,6 +805,7 @@ GUIDE = """\
   wr complete <id>          fullfør nå hvis ingenting blokkerer, ellers slå på auto-complete
   wr abandon <id>           forlat PR-en
   wr open <id>              åpne i nettleser
+  wr title <id>             bare tittelen
   wr draft <id>             review-utkastet en agent har skrevet: vurdering, stemme, kommentarer,
                               spørsmål til meg · --path hvor fila ligger · --format formatet
   wr post <id>              post utkastet: én tråd per kommentar (inline på file:line), så stemmen
@@ -896,7 +902,8 @@ def main():
     s.set_defaults(fn=cmd_new)
 
     for name, fn, h in (("complete", cmd_complete, "complete (or auto-complete) a PR"),
-                        ("abandon", cmd_abandon, "abandon a PR"), ("open", cmd_open, "open PR in browser")):
+                        ("abandon", cmd_abandon, "abandon a PR"), ("open", cmd_open, "open PR in browser"),
+                        ("title", cmd_title, "just the title (claude/mods/pr-utkast)")):
         s = sub.add_parser(name, help=h)
         s.add_argument("id", type=int)
         s.set_defaults(fn=fn)

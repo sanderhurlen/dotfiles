@@ -147,6 +147,7 @@ _bins_wr() {
     'complete:complete (or auto-complete) a PR'
     'abandon:abandon a PR'
     'open:open PR in browser'
+    'title:just the title (claude/mods/pr-utkast)'
     'draft:a review agent'\''s draft\: comments and vote, not yet posted'
     'threads:a PR'\''s discussion threads with status and replies'
     'post:post the draft'\''s comments and vote'
@@ -164,10 +165,11 @@ _bins_wr() {
     (complete) _arguments '1:id:_bins_prs' ;;
     (abandon) _arguments '1:id:_bins_prs' ;;
     (open) _arguments '1:id:_bins_prs' ;;
+    (title) _arguments '1:id:_bins_prs' ;;
     (draft) _arguments '1:id:_bins_prs' '--path[print where the draft lives]' '--format[the draft'\''s format, for the agent writing it]' '--line[{line, posted, vote, comments} as JSON for the mod, null without a draft]' '--json[the draft as it is, null without one]' '--vote[set the vote]:vote:(approve suggestions wait reject none)' '--skip[flip whether comment N is posted]:N: ' ;;
     (threads) _arguments '1:id:_bins_prs' '(-m --mine)'{-m,--mine}'[only threads I started]' ;;
     (post) _arguments '1:id:_bins_prs' '(-n --dry-run)'{-n,--dry-run}'[]' '--again[post even if it was posted before]' ;;
-    (help) _arguments '1::topic:(live ls branches new complete abandon open draft threads post help)' ;;
+    (help) _arguments '1::topic:(live ls branches new complete abandon open title draft threads post help)' ;;
   esac
 }
 
