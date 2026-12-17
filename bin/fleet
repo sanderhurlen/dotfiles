@@ -1096,7 +1096,8 @@ def remove(c, raw, force=False):
             subprocess.run(["claude", "rm", a["id"]], capture_output=True)
             done.append(f"session {a.get('name') or a['id']}")
     if os.path.isdir(t.path):
-        if t.locked and force:
+        pid = re.search(r"pid (\d+)", t.locked or "")
+        if t.locked and (force or (pid and not alive(int(pid.group(1))))):  # Claude's lock outlives its session
             wf.sh("git", "-C", t.main, "worktree", "unlock", t.path)
         r = subprocess.run(["git", "-C", t.main, "worktree", "remove"] + (["--force"] if force else []) + [t.path],
                            capture_output=True, text=True)
