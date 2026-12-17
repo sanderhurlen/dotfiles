@@ -102,7 +102,7 @@ _bins_wi() {
     (set) _arguments '1:id:_bins_items' '(-s --state)'{-s,--state}'[state; done = typens ferdig-state]:state: ' '(-a --assignee)'{-a,--assignee}'[@me | none | e-post]:assignee: ' '(-g --tag)'{-g,--tag}'[legg til tag, gjentas]:tag: ' '(-p --parent)'{-p,--parent}'[parent (erstatter en eksisterende)]:parent: ' '(-b --blocked-by)'{-b,--blocked-by}'[predecessor, gjentas]:blocked_by: ' '(-d --description)'{-d,--description}'[beskrivelse, tekst eller HTML; - leser stdin]:description: ' '(-f --field)'{-f,--field}'[vilkårlig felt, gjentas]:FELT=VERDI: ' '(-c --comment)'{-c,--comment}'[kommentar etterpå; - leser stdin]:comment: ' '(-G --untag)'{-G,--untag}'[fjern tag, gjentas]:untag: ' '--title[]:title: ' ;;
     (comment) _arguments '1:id:_bins_items' '*:text: ' ;;
     (open) _arguments '1:id:_bins_items' ;;
-    (title) _arguments '1:id:_bins_items' ;;
+    (title) _arguments '1:id:_bins_items' '--json[also url, parent and linked PRs, as JSON]' ;;
     (help) _arguments '1::topic:(mine ls sprint q ask triage tree show new set comment open title help)' ;;
   esac
 }

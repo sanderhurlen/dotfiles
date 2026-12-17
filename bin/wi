@@ -23,7 +23,7 @@
 #   wi set 8700 -s done -g x state, assignee, tags (+-g/-G), parent, blockers, fields
 #   wi comment 8700 "tekst"  comment; text or HTML, - reads stdin
 #   wi open 8700             open in browser
-#   wi title 8700            just the title
+#   wi title 8700 [--json]   just the title (--json: with url, parent, linked PRs)
 #   wi help                  explained (Norwegian)
 #
 # Deterministic: same filters, same WIQL, same order (state, then id).
@@ -890,7 +890,32 @@ def cmd_open(a):
 
 
 def cmd_title(a):
-    print(wf.get(a.id).title)
+    """The title; --json: also its url, parent and the PRs linked to it (claude/mods/wi-lenke)."""
+    A()
+    it = wf.get(a.id)
+    if not a.json:
+        print(it.title)
+        return
+    parent = next(iter(wf.many(it.links(PARENT))), None)
+    raw = A().rest(f"wit/workitems/{a.id}?$expand=relations").get("relations") or []
+    # vstfs:///Git/PullRequestId/<project id>%2f<repo id>%2f<pr id>
+    ids = [int(urllib.parse.unquote(r["url"]).rsplit("/", 1)[1])
+           for r in raw if r["url"].startswith("vstfs:///Git/PullRequestId/")]
+    prs = []
+    for id in sorted(ids, reverse=True):
+        try:
+            pr = A().rest(f"git/pullrequests/{id}")
+        except RuntimeError:
+            continue  # deleted with its repo
+        if pr["status"] == "abandoned":
+            continue
+        repo = pr["repository"]
+        prs.append({"id": id, "title": pr["title"], "status": pr["status"], "repo": repo["name"],
+                    "url": f"{A().org}/{urllib.parse.quote(repo['project']['name'])}/_git/"
+                           f"{urllib.parse.quote(repo['name'])}/pullrequest/{id}"})
+    print(json.dumps({"id": it.id, "title": it.title, "url": it.url,
+                      "parent": parent and {"id": parent.id, "title": parent.title, "url": parent.url},
+                      "prs": prs}, ensure_ascii=False))
 
 
 GUIDE = """\
@@ -921,7 +946,7 @@ GUIDE = """\
                           · -d beskrivelse · -f Felt=verdi · --title · -c kommentar
   wi comment <id> <tekst> kommentar; - leser stdin
   wi open <id>            åpne i nettleser
-  wi title <id>           bare tittelen
+  wi title <id> [--json]  bare tittelen; --json: også lenke, forelder og lenkede PR-er
   wi help [kommando]      denne teksten, eller flaggene til én kommando
 
 {b}FILTRE{r}  {d}(ls, mine, sprint, q){r}
@@ -1066,6 +1091,7 @@ def main():
 
     s = sub.add_parser("title", help="just the title (claude/mods/wi-lenke)")
     s.add_argument("id", type=int)
+    s.add_argument("--json", action="store_true", help="also url, parent and linked PRs, as JSON")
     s.set_defaults(fn=cmd_title)
 
     s = sub.add_parser("help", help="forklaring av kommandoer og filtre")
