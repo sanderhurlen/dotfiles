@@ -574,8 +574,8 @@ def agents(raw):
 
 class Go:
     """The go session (fleet-wi-<i>-go) of a work item my PR links, in a checkout on the PR's source branch:
-    it wrote the code, so fixing the PR continues it (claude --bg --resume) instead of starting a fix agent
-    that knows nothing. state: as agents() has it."""
+    it wrote the code, so the fix agent (fleet-pr-<id>-fix) is a copy of it (claude --bg --resume --fork-session)
+    instead of a new session that knows nothing; the go session keeps its name. state: as agents() has it."""
     def __init__(self, name, sid, cwd, state):
         self.name, self.sid, self.cwd, self.state = name, sid, cwd, state
 
@@ -596,13 +596,6 @@ def go_of(m, raw):
         if r.returncode == 0 and r.stdout.strip() == m.source:
             return Go(canon(a["name"]), a["sessionId"], cwd, a.get("state") or a.get("status") or "?")
     return None
-
-
-def fixer(x):
-    """The agent name that fixes a row: a Mine's go session when it has one, else agent_name."""
-    m = getattr(x, "x", x)
-    go = getattr(m, "go", None) if isinstance(m, Mine) and getattr(x, "role", None) == "fix" else None
-    return go.name if go else agent_name(x)
 
 
 def idle(a):
@@ -1414,10 +1407,10 @@ def plan(x, prompt=None, role=None):
         x = Auto(x)
     m = getattr(x, "x", x)
     go = getattr(m, "go", None) if isinstance(m, Mine) and role is None and getattr(x, "role", None) == "fix" else None
-    if go:  # the go session that made the PR fixes it, with what it knows
+    if go:  # a copy of the go session that made the PR fixes it, with what it knows, as the fix agent
         if go.state in BUSY:
             raise RuntimeError(f"{go.name} jobber fortsatt på {m.source} ({go.state})")
-        return go.cwd, ["claude", SKIP, "--bg", "--resume", go.sid] \
+        return go.cwd, ["claude", SKIP, "--bg", "--resume", go.sid, "--fork-session", "-n", session_name(x)] \
             + (["--settings", hook_settings()] if HOOKED else []) + [prompt or x.prompt]
     if hasattr(x, "where"):
         cwd, wt = x.where()
@@ -1487,7 +1480,8 @@ def launch(x, prompt=None, role=None):
         raise RuntimeError((r.stderr or r.stdout).strip().splitlines()[-1] if (r.stderr or r.stdout).strip()
                            else f"claude exited {r.returncode}")
     m = re.search(r"backgrounded · (\w+)", r.stdout)
-    who = f"{fixer(x)} fortsetter" if "--resume" in cmd else f"{session_name(x, role)} startet"
+    go = getattr(getattr(x, "x", x), "go", None) if "--resume" in cmd else None
+    who = f"{session_name(x, role)} startet" + (f" fra {go.name}" if go else "")
     return f"▶ {who}{f' ({m.group(1)})' if m else ''} i {short(cwd)}: {cmd[-1][:60]}" \
         + env + doing(x, role)
 
@@ -1525,7 +1519,7 @@ def starts(x):
     if isinstance(x, Group):
         return group_starts(x)
     if isinstance(x, Mine):
-        go = f" · fortsetter {x.go.name}" if getattr(x, "go", None) else ""
+        go = f" · fra {x.go.name}" if getattr(x, "go", None) else ""
         return [(f"fiks: {'; '.join(x.todo) or 'sjekk bygg og kommentarer'} · svar som utkast{go}", x, None, None),
                 (f"fiks og svar direkte i trådene (ikke utkast){go}", x, None, x.fix("direkte")),
                 (f"/code-review {x.source} mot {x.target}", x, "code-review",
@@ -1564,8 +1558,6 @@ def start_menu(x, agents_):
     """The menu enter opens on a Work/Review/Mine: numbered prompts from starts(), e for my own.
     Asks y/n first when an agent with that role already exists."""
     def ask(r, role):
-        if role is None and fixer(r) != agent_name(r):  # continues the go session, starts nothing new
-            return False
         st = agents_.get(name := agent_name(r, role))
         return f"{name} finnes allerede ({st}) — start ny?" if st else False
     opts = [(str(n), label, lambda r=r, p=p, role=role: launch(r, p, role), ask(r, role))
@@ -1919,10 +1911,10 @@ class Pilot:
             line = f"🤖 {x.key} feilet: {e}"
         else:
             st["failed"].pop(x.key, None)
-            self.pending[fixer(Auto(x, why))] = time.time()
+            self.pending[agent_name(Auto(x, why))] = time.time()
             line = "🤖 " + line
             if notify_ and self.cfg["notify"]["start"]:
-                notify_one(f"🤖 startet {fixer(Auto(x, why))}", f"!{x.id} {x.title}")
+                notify_one(f"🤖 startet {agent_name(Auto(x, why))}", f"!{x.id} {x.title}")
         st["started"].setdefault(x.key, []).append(fp)
         return line
 
@@ -1960,7 +1952,7 @@ class Pilot:
                 continue
             why, fp, at = t
             seen = st["seen"].setdefault(fp, now)
-            name = fixer(Auto(x, why))
+            name = agent_name(Auto(x, why))
             agent = s.agents.get(name)
             tries = st["started"].get(x.key, [])
             done = set().union(*map(fp_parts, tries))
@@ -2129,7 +2121,7 @@ def pilot_options(p, x):
         return []
     muted = x.key in p.load()["muted"]
     now = ("n", "triager i bakgrunnen nå", lambda: p.now(x), False) if isinstance(x, Work) else \
-        ("n", "kjør auto nå", lambda: p.now(x), f"start autopilot-agent {fixer(x)} nå?")
+        ("n", "kjør auto nå", lambda: p.now(x), f"start autopilot-agent {agent_name(x)} nå?")
     return [("z", "slå på autopilot igjen" if muted else "demp autopilot for raden", lambda: p.mute(x), False), now]
 
 
@@ -2934,7 +2926,7 @@ def write_state(snap, everyone, open_=(), cur=None, msg="", done=False):
                             "negativeVotes": dict(m.votes), "activeThreads": m.threads,
                             "workItems": sorted(m.items), "todo": m.todo,
                             "group": {"id": m.group.id, "title": m.group.title, "url": m.group.url}
-                            if m.group else None, "agent": fixer(m),
+                            if m.group else None, "agent": agent_name(m),
                             "agents": dict(owned(snap.agents, m)), "start": f"fleet fix {m.id}"}
                            for m in snap.mine],
         "orphanAgents": [{"name": o.name, "id": o.sid, "state": o.state, "cwd": o.cwd,
@@ -3697,8 +3689,8 @@ GUIDE = """\
           (`wr draft <id>`: hva den skal løse, om den gjør det, kommentarer, stemme); uten klone: forklar PR-en
   min PR → claude --bg -n fleet-pr-<id>-fix "<hva som blokkerer + instrukser>"  i checkouten som
           allerede har kildebranchen, ellers i worktree fleet-pr-<id>-fix i klonen. Pusher, completer ikke.
-          Laget go-økta til et lenket work item PR-en, og står den fortsatt på kildebranchen, fortsetter
-          fiksen den i stedet (claude --bg --resume, «▶ go» på PR-linja) — den vet hvorfor koden ble som den ble.
+          Laget go-økta til et lenket work item PR-en, og står den fortsatt på kildebranchen, er fix-agenten
+          en kopi av den (claude --bg --resume --fork-session -n fleet-pr-<id>-fix) — den vet hvorfor koden ble som den ble.
           Jobber go-økta fortsatt, venter fiksen.
   Alle startes med --dangerously-skip-permissions — også agent view (`{agents}`).
   Kloner finnes én mappe ned i FLEET_ROOTS (default ~/visense, kolon-separert).
