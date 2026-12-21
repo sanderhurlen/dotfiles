@@ -13,6 +13,7 @@ declare module 'claude-code' {
   interface PluginState {
     'pr-utkast': {
       prs: Shaped<Pr[]>
+      bound: { cwd: string; ids: number[] }
       drafts: Shaped<Draft[]>
       confirming: number | 'all' | null
       gone: number[]

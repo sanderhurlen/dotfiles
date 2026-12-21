@@ -62,6 +62,21 @@ test('one PR in fleet\'s worktree: its repo is the clone\'s name', async ($, on)
   await ui.unmount()
 })
 
+test('a PR left in state from elsewhere: a session outside fleet\'s worktrees shows no band', async ($, on) => {
+  let cwd = '/r/visense-core/.claude/worktrees/fleet-pr-8503-review'
+  on('command.register', () => ({ value: { command: 'x' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: cwd }))
+  on('fs.read', () => { throw new Error('no manifest') })
+  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify(LINE('approve')), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  await $.session.start({ cwd, surface: 'terminal', isInteractive: true })
+  cwd = '/Users/x/.dotfiles'
+  await $.session.start({ cwd, surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /8503/ })).toBeUndefined()
+  await ui.unmount()
+})
+
 test('a group: Post alle asks once, posts each, and the ✓ rows go after a while', async ($, on) => {
   const posted = new Set<string>()
   const ran: string[][] = []

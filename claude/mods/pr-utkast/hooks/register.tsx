@@ -3,7 +3,8 @@
 // which comments go out; /post and /utkast do the same from the prompt. A group has «Post alle»
 // (p), asked once; a posted PR is a ✓ row that goes 10 s after it was posted from here. The PRs come from
 // the session's directory: fleet's worktree fleet-pr-<id>-review (or -rereview, or -fix) for one PR,
-// a group's directory with .fleet.json for several; `/utkast <id>` binds one by hand.
+// a group's directory with .fleet.json for several; `/utkast <id>` binds one by hand, in that directory
+// only. Read again at every start and turn, so a value left from another session shows nothing here.
 // Everything about a draft — where it lives, what it says, posting it — is `wr`'s; this
 // only shows what `wr draft --line` reports and runs `wr`.
 
@@ -14,6 +15,7 @@ import type { Draft, Pr } from '../types'
 
 // the tags decline what earlier versions stored, which outlives a reload (prs-2: a single PR has its repo)
 const prs = atom({ plugin: 'pr-utkast', key: 'prs' } as const, [], { shape: 'prs-2' })
+const bound = atom({ plugin: 'pr-utkast', key: 'bound' } as const, { cwd: '', ids: [] }) // /utkast <id>, where
 const drafts = atom({ plugin: 'pr-utkast', key: 'drafts' } as const, [], { shape: 'drafts-2' })
 const confirming = atom({ plugin: 'pr-utkast', key: 'confirming' } as const, null)
 const paneFor = atom({ plugin: 'pr-utkast', key: 'paneFor' } as const, null)
@@ -54,7 +56,17 @@ async function find($: EngineInterface): Promise<Pr[]> {
   }
 }
 
+// the PRs of this directory, and those bound by hand while in it
+async function locate($: EngineInterface) {
+  const cwd = await $.session.cwd()
+  const found = await find($)
+  const { cwd: at, ids } = await read($, bound)
+  const extra = at === cwd ? ids.filter(id => !found.some(p => p.id === id)).map(id => ({ id, repo: '' })) : []
+  await update($, prs, () => [...found, ...extra])
+}
+
 async function refresh($: EngineInterface) {
+  await locate($)
   const out: Draft[] = []
   for (const pr of await read($, prs)) {
     const { isOk, text } = await wr($, ['draft', String(pr.id), '--line'])
@@ -122,10 +134,6 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'post', description: 'Post review-utkastet til PR-en; /post <id> i en gruppe' })
     await $.command.register({ name: 'utkast', description: 'Vis review-utkastene; /utkast <id> velger PR' })
-    if ((await read($, prs)).length === 0) {
-      const found = await find($)
-      await update($, prs, () => found)
-    }
     await refresh($)
 
     return next(e)
@@ -141,7 +149,8 @@ export const register: Register = on => {
   on('command.run', { command: 'utkast' }, async ($, e) => {
     const given = e.args.trim().replace(/^!/, '')
     if (/^\d+$/.test(given) && !(await read($, prs)).some(p => p.id === Number(given))) {
-      await update($, prs, list => [...list, { id: Number(given), repo: '' }])
+      const cwd = await $.session.cwd()
+      await update($, bound, b => ({ cwd, ids: b.cwd === cwd ? [...b.ids, Number(given)] : [Number(given)] }))
       await refresh($)
     }
     const ids = /^\d+$/.test(given) ? [Number(given)] : (await read($, prs)).map(p => p.id)
