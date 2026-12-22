@@ -24,7 +24,7 @@ def sak(config, kanal=None):
     return next(s for s in les(config.db, NÅ).saker if kanal in (None, s.kanal))
 
 
-async def test_mail_får_utkast_av_seg_selv_teams_bare_når_jeg_ber(start, config):
+async def test_teams_uten_auto_utkast_får_det_når_jeg_ber(start, config):
     r = FalskRunner(svar)
     a = start(r, kanaler_=("mail", "teams"), auto_utkast=("mail",))
     await poll(a)
@@ -101,3 +101,24 @@ def test_uten_puls_sier_fleet_ifra_og_bestiller_ikke(config):
 def test_auto_utkast_er_begge_kanaler_når_config_ikke_sier_noe(tmp_path):
     (tmp_path / "config.json").write_text("{}")
     assert last(tmp_path).auto_utkast == ("mail", "teams")
+
+
+async def test_teams_har_egne_regler_og_tomt_utkast_er_bare_spørsmålet(start, config):
+    """Vet agenten ikke svaret, lar den teksten stå tom: raden viser spørsmålet. Ber jeg om utkastet, må den skrive."""
+    from tower.utkast import BEDT_TEAMS, INNSPILL_INSTRUKS, INSTRUKS, INSTRUKS_TEAMS
+
+    r = FalskRunner(svar, utkast=lambda p: {"tekst": "jepp" if "<instruks>" in p else "", "sjekk": ["når den går ut"]})
+    m = start(r, kanaler_=("mail", "teams"))
+    await poll(m)
+    assert {i == INSTRUKS_TEAMS for i, p in zip(r.instrukser, r.utkast_kall) if "Kanal: teams" in p} == {True}
+    assert {i == INSTRUKS for i, p in zip(r.instrukser, r.utkast_kall) if "Kanal: mail" in p} == {True}
+    s = sak(config, "teams")
+    assert s.svar and not s.utkast and not s.skriver and not s.feil
+    antall = len(r.utkast_kall)
+    await poll(m)
+    assert len(r.utkast_kall) == antall  # tomt er et svar: ikke på nytt av seg selv
+
+    assert await m.utfør(s.id, s.melding_id, "utkast", "") is None
+    await ro(m)
+    assert next(x for x in les(config.db, NÅ).saker if x.id == s.id).utkast == "jepp"
+    assert BEDT_TEAMS in r.instrukser[-1] and INNSPILL_INSTRUKS in r.utkast_kall[-1] and r.verktøy[-1]

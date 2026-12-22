@@ -205,7 +205,8 @@ class Motor:
         if handling == "utkast":
             if rad.utkast and rad.utkast.status == GENERERER and rad.utkast.melding_id == melding_id:
                 return "agenten skriver allerede"
-            auto = rad.triage and rad.triage.kategori == "svar"
+            # Teams: utkastet som kom av seg selv var tomt eller ikke godt nok, så nå skal den lete og skrive noe
+            auto = rad.triage and rad.triage.kategori == "svar" and t.kanal != "teams"
             self.regenerer(tråd_id, arg or ("" if auto else INNSPILL))
         elif handling == "triager":
             if not (ny := self.db.ny_triage(tråd_id)):

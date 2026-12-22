@@ -13,7 +13,11 @@ from tower.prompt import tråd_tekst
 
 INSTRUKSER = Path(__file__).parent / "instrukser"
 INSTRUKS = (INSTRUKSER / "utkast.md").read_text()
-INSTRUKS_VERKTØY = INSTRUKS + "\n" + (INSTRUKSER / "utkast-verktøy.md").read_text()
+INSTRUKS_TEAMS = (INSTRUKSER / "utkast-teams.md").read_text()  # få ord, og tom tekst når bare jeg vet svaret
+VERKTØY = (INSTRUKSER / "utkast-verktøy.md").read_text()
+INSTRUKS_VERKTØY = INSTRUKS + "\n" + VERKTØY
+BEDT_TEAMS = ("\nSander har bedt om dette utkastet, så `tekst` skal aldri være tom. Mangler et faktum også etter at du har "
+              "lett, sett inn en plassholder [[hva som mangler]].\n")
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -123,11 +127,12 @@ async def skriv_utkast(runner: Runner, t: Tråd, kunnskapsbase: str = "", instru
 
     Med verktøy ingen nye forsøk (et tak som treffes, treffes igjen), og Research med ugyldig kilde forkastes.
     """
+    teams = t.kanal == "teams"
     if verktøy:
-        r = await runner.kjør(INSTRUKS_VERKTØY, SCHEMA_RESEARCH, prompt(t, kunnskapsbase, instruks, forrige, verktøy),
+        r = await runner.kjør(INSTRUKS_TEAMS + BEDT_TEAMS + VERKTØY if teams else INSTRUKS_VERKTØY, SCHEMA_RESEARCH, prompt(t, kunnskapsbase, instruks, forrige, verktøy),
                               verktøy=verktøy)
     else:
-        r = await med_nytt_forsøk(runner, INSTRUKS, SCHEMA, prompt(t, kunnskapsbase, instruks, forrige, None))
+        r = await med_nytt_forsøk(runner, INSTRUKS_TEAMS if teams else INSTRUKS, SCHEMA, prompt(t, kunnskapsbase, instruks, forrige, None))
     research, forkastet = [], 0
     for f in r.svar.get("research", []) if verktøy else []:
         if (k := kilde(f["kilde"], verktøy.kataloger)) and f["faktum"].strip():
