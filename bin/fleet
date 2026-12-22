@@ -12,7 +12,7 @@
 #   fleet                    live list (TUI); in Ghostty also opens `claude agents` (only sessions under the
 #                            first root) in a pane to the left;
 #                            autopilot: starts review/fix agents by itself, weekdays 07–17 (~/.config/fleet/config.toml),
-#                            and triages new Issues/Bugs assigned to me (`wi triage --save`; m → t to approve);
+#                            and triages new Issues/Bugs assigned to me (`wi triage --save`; enter → t to approve);
 #                            keeps the Mac from idle-sleeping while it runs (caffeinate -i);
 #                            shows `wp upkeep`'s pipeline-warning proposals: nothing is created until I accept one
 #   fleet ls                 same list, printed once
@@ -38,7 +38,7 @@
 # fleet-wi-<id>-<role> / fleet-pr-<id>-<role> (fleet-pr-7012-fix, fleet-pr-6966-review), so every
 # agent on a PR or work item shows on its row and goes when it does.
 # Two tabs (tab key): «fleet», the list, and «tower», what waits for me — mail and Teams, PR drafts, agents. Mail and Teams text is never written to screen.txt/state.json, only counts.
-# TUI: ? what fleet does · ↑↓/jk move · m actions for the row · enter start agent (pick prompt, or type one) · →/← unfold/fold a map, spec or iteration · o open · a all PRs · ←/→ in the PR list: reviewed PRs · A autopilot · J launchd jobs · r refresh · q quit
+# TUI: ? what fleet does · ↑↓/jk move · enter (or m) actions for the row, starting its agent on top · →/← unfold/fold a map, spec or iteration · o open · a all PRs · ←/→ in the PR list: reviewed PRs · A autopilot · J launchd jobs · r refresh · q quit
 
 import argparse
 import concurrent.futures
@@ -214,7 +214,7 @@ def unfold(m):
 
 
 class Gone:
-    """A work item fleet took me off (assigned to me over OLD days): enter/m → t takes it back."""
+    """A work item fleet took me off (assigned to me over OLD days): enter → t takes it back."""
     def __init__(self, it, at):
         self.it, self.at = it, at  # at: unix time I was unassigned, None while I still have it (fleet ls)
         self.id, self.title, self.url, self.project, self.type = it.id, it.title, it.url, it.project, it.type
@@ -1520,7 +1520,7 @@ def group_starts(g):
 
 
 def starts(x):
-    """[(label, row, role, prompt)] offered when enter starts an agent on x: its own prompt first, then
+    """[(label, row, role, prompt)] offered in x's menu (row_menu) to start an agent: its own prompt first, then
     fixing its PRs, then what fits the kind of row. row is whose agent (key, cwd) runs it, role
     names it among the row's agents (None = row's own); prompt None = row's own."""
     if isinstance(x, Group):
@@ -1561,17 +1561,17 @@ def starts(x):
     return out
 
 
-def start_menu(x, agents_):
-    """The menu enter opens on a Work/Review/Mine: numbered prompts from starts(), e for my own.
-    Asks y/n first when an agent with that role already exists."""
+def start_options(x, agents_):
+    """The ways to start an agent on a Work/Review/Mine/Group, for row_menu: the row's own on g (f: fix my PR),
+    the others numbered from 2, e for a prompt of my own. Asks y/n first when an agent with that role already
+    exists."""
     def ask(r, role):
         st = agents_.get(name := agent_name(r, role))
         return f"{name} finnes allerede ({st}) — start ny?" if st else False
-    opts = [(str(n), label, lambda r=r, p=p, role=role: launch(r, p, role), ask(r, role))
+    own = "f" if isinstance(x, Mine) else "g"
+    opts = [(own if n == 1 else str(n), f"▶ {label}", lambda r=r, p=p, role=role: launch(r, p, role), ask(r, role))
             for n, (label, r, role, p) in enumerate(starts(x)[:9], 1)]
-    what = f"#{x.id}" if isinstance(x, (Work, Group)) else f"!{x.id}"
-    return (f"start agent · {what} {x.title[:40]}",
-            opts + [("e", "egendefinert prompt …", lambda text: launch(x, f"{about(x)}\n\n{text}", "ask"), "edit")])
+    return opts + [("e", "▶ egendefinert prompt …", lambda text: launch(x, f"{about(x)}\n\n{text}", "ask"), "edit")]
 
 
 def about(x):
@@ -1991,7 +1991,7 @@ class Pilot:
                         notify_one(f"🤖 ga opp {x.key}", f"!{x.id} {x.title} — {why}")
                 continue
             if work_age(when, local, days) > self.c["backlog_hours"]:
-                chips[x.key] = ("💤 for gammel · m → n", "dim")
+                chips[x.key] = ("💤 for gammel · enter → n", "dim")
                 continue
             due.append((isinstance(x, (Review, Group)), when, x, why, fp))
         due.sort(key=lambda d: d[:2])  # fixes first, oldest first
@@ -2024,7 +2024,7 @@ class Pilot:
 
     def triage(self, s, st, chips, work):
         """Untriaged rows get `wi triage --save` once, in the background; the proposal waits in
-        wi's cache until I look at it (m → t). Nothing is written to ADO here."""
+        wi's cache until I look at it (enter → t). Nothing is written to ADO here."""
         for k, (p, w) in list(self.procs.items()):
             if p.poll() is None:
                 continue
@@ -2224,7 +2224,7 @@ def post_option(r):
 
 
 def pushed_chip(r):
-    """🔁 when the author pushed after I posted. A draft waiting to be posted isn't on the row (m → p has it)."""
+    """🔁 when the author pushed after I posted. A draft waiting to be posted isn't on the row (enter → p has it)."""
     if pushed_since(r):
         return [("  🔁 nye commits siden min review", "yellow")]
     return []
@@ -2494,6 +2494,16 @@ def menu(x, pilot=None, agents_=None):
         *code_option(x),
         *pilot_options(pilot, x),
         ("o", "åpne i nettleser", lambda: subprocess.run(["open", x.url]) and "", False)])
+
+
+def row_menu(x, pilot=None, agents_=None):
+    """What enter (and m) shows on a row in the list: starting an agent, the row's own on top, then menu()'s
+    actions. enter twice starts the row's agent."""
+    title, acts = menu(x, pilot, agents_)
+    if not isinstance(x, (Work, Review, Mine, Group)):
+        return title, acts
+    start = start_options(x, agents_ or {})
+    return title, start + [o for o in acts if o[0] != start[0][0]]  # menu()'s own way to start it is the top one
 
 
 # ── tower ───────────────────────────────────────────────────────────────────
@@ -3520,7 +3530,7 @@ def tui(scr, a, engine):
             for n, (k_, _, _, _) in enumerate(opts, 1):  # the top one is also enter: shown as ↵
                 put(by + n, bx + 3, "↵" if n == 1 else k_, 1, pal["yellow"] | curses.A_BOLD)
         keys = "↑↓ flytt · enter valg · o åpne · tab fleet · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "tower" else \
-            f"tab tower{f' ({turn.n})' if turn.n else ''} · ↑↓ flytt · m valg · enter start agent · →/← fold ut/inn kart/spec/iterasjon · o åpne · a {'mine' if a.all else 'alle'} PRer · A autopilot · J jobber · ? hjelp · r oppdater · q avslutt" \
+            f"tab tower{f' ({turn.n})' if turn.n else ''} · ↑↓ flytt · enter valg · →/← fold ut/inn kart/spec/iterasjon · o åpne · a {'mine' if a.all else 'alle'} PRer · A autopilot · J jobber · ? hjelp · r oppdater · q avslutt" \
                f"  ·  {short(OUT)}/screen.txt"
         if edit:
             put(h - 1, 0, f"{edit[0]}: {edit[1]}"[-(w - 2):] + "█", w - 1, pal["cyan"] | curses.A_BOLD)
@@ -3680,12 +3690,8 @@ def tui(scr, a, engine):
         elif isinstance(cur, Gone) and k in (curses.KEY_LEFT, ord("h")):
             open_.discard("released")
             key = "fleet-released"
-        elif k == ord("m"):
-            pop = menu(cur, pilot, s.agents)
-        elif isinstance(cur, (Cleanup, Orphan, Bundle, Proposal, Gone)) and k in (10, 13, curses.KEY_ENTER, ord("v")):
-            pop = menu(cur)
-        elif k in (10, 13, curses.KEY_ENTER):
-            pop = start_menu(cur, s.agents)
+        elif k in (10, 13, curses.KEY_ENTER, ord("m")):
+            pop = row_menu(cur, pilot, s.agents)
         if sel != moved:
             sel = max(0, min(sel, len(rows) - 1))
             key = rows[sel].key if rows else None
@@ -3926,9 +3932,9 @@ GUIDE = """\
                Først nåværende sprint (eller kart/spec/Issue med en task av meg i den).
                Andre iterasjoner nederst, over de fjernede: én grå rad per iterasjon i datorekkefølge, «ingen sprint»
                sist. Foldet inn ved start (→/← eller enter); innfoldet viser den ● Doing, ▶ agenter som kjører og
-               ⏸ som venter. Itemene er grå, unntatt PR-, agent- og autopilot-merker. m → i flytter sprint.
+               ⏸ som venter. Itemene er grå, unntatt PR-, agent- og autopilot-merker. enter → i flytter sprint.
   Fjernet      tildelt meg over {old} dager (siden jeg sist ble tildelt, uansett sprint): fleet fjerner meg som assignee
-               og lister dem under «fjernet fra meg» nederst (foldet; →/← eller enter). enter/m → t tar saken tilbake
+               og lister dem under «fjernet fra meg» nederst (foldet; →/← eller enter). enter → t tar saken tilbake
                (tildeler meg igjen, {old} nye dager); `fleet wi <id> take` gjør det samme. Lukket eller tildelt
                andre: borte fra lista. `fleet ls` fjerner ingen, den bare viser dem.
   PRer         aktive, ikke draft, ikke mine. To sider, ←/→ i lista / -R bytter:
@@ -3948,7 +3954,7 @@ GUIDE = """\
   Foreldreløse fleet-agenter der work item/PR ikke lenger er i lista (Done, godkjent,
                completed, tatt bort). Ferdige agenter på en borte PR eller et Done work item
                fjernes av seg selv når transkriptet har stått urørt {grace} t (se OPPRYDDING);
-               resten manuelt: enter/m → x, eller `fleet prune`. Står under «Foreldreløst»,
+               resten manuelt: enter → x, eller `fleet prune`. Står under «Foreldreløst»,
                med worktreet agenten jobber i innrykket rett under.
 
 {b}KOMMANDOER{r}
@@ -3980,13 +3986,14 @@ GUIDE = """\
   fleet help                denne teksten
 
 {b}TASTER{r}
-  ↑↓ / j k  flytt · enter start agent · o åpne i nettleser · a mine/alle PRer · ←/→ i PR-lista: PRer å reviewe/reviewa · r oppdater · q avslutt
+  ↑↓ / j k  flytt · enter valg for raden · o åpne i nettleser · a mine/alle PRer · ←/→ i PR-lista: PRer å reviewe/reviewa · r oppdater · q avslutt
   ?         denne teksten (q tilbake)
   A         autopilot: a slå av/på · u tillat utenfor arbeidstid i 1 t (a gjelder økta)
   J         launchd-jobbene (`chores status`): sist og neste kjøring, ⚠ forfalt / trenger deg, ✗ feilet;
             jobbens tast → i hva den gjør, hva som feilet og hva du kan gjøre · k kjør nå · l loggen
   → / l     fold ut kart/spec (åpne tickets: ledig / tatt / blokkert) · ← / h fold inn · space veksle
-  m         valg for raden:
+  enter     valg for raden (m gjør det samme). Øverste valg vises som ↵ og tas av enter, så enter to ganger starter
+            radens agent; de andre måtene å starte på (▶) står rett under, se START AGENT:
               gruppe     (▾ #id: review-PRer av samme forfatter på samme work item) g én review-agent for
                          alle · r re-review · z/n autopilot · o åpne work item
               PR         a approve · u auto-complete · c complete · x abandon · g review-agent ·
@@ -3996,22 +4003,21 @@ GUIDE = """\
               work item  t triage (Issue/Bug: `wi triage` her i terminalen, y skriver til ADO) ·
                          s endre status (1–9) · i sprint: nåværende/neste/forrige (lages om den mangler) · g agent · v VS Code ·
                          z demp/slå på auto-triage · n triager nå (utriagerte) · o åpne
-              fjernet    (under «fjernet fra meg»; enter gjør det samme) t ta tilbake · o åpne
+              fjernet    (under «fjernet fra meg») t ta tilbake · o åpne
               min PR     f fix-agent · u auto-complete · b bygg på nytt (utløpt) · c complete · x abandon ·
                          r rydd ferdig fix-agent (sesjon, worktree, lokal branch; bare når alt er pushet) ·
                          p post svar-utkastet · z demp/slå på autopilot · n kjør auto nå · o åpne
               agent      x fjern (stop + rm) · s stopp
               pipeline-varsel  forslag fra `wp upkeep` (launchd kl 11) — ingenting er opprettet ennå:
                          f fiks nå (agent per repo, uten work item) · w via work item (Issue + Task og agent per repo) ·
-                         x avvis (foreslås ikke igjen) · o åpne run · enter viser valgene
+                         x avvis (foreslås ikke igjen) · o åpne run
             complete og abandon spør y/n først; rydding (x, f) gjør det med en gang. esc lukker.
   v         VS Code i itemets worktree (⎇ på linja). Kopierer .env* fra hovedtreet dit
             worktreet har mappa men ikke fila — eksisterende filer røres ikke.
             Worktree hører til itemet når mappe- eller branchnavnet har id-en: fleet-<id>,
             t<id>, feat/<id>-…
-  enter     start agent — velg prompt:
-              ↵/1 radens egen (/implement, /wayfinder, /review-pr → utkast, fiks-prompten);
-                  i alle menyer er øverste valg også enter (vises som ↵)
+  START AGENT (▶ i menyen):
+              ↵   radens egen (/implement, /wayfinder, /review-pr → utkast, fiks-prompten), også g, på min PR f
               2…  work item: fiks lenket PR · /diagnosing-bugs (Bug) el. /tdd · /code-review
                   (har PR/worktree) · /to-tickets (spec) · oppsummer (kart)
                   PR: forklar for meg · test lokalt   min PR: /code-review · /pr
@@ -4048,7 +4054,7 @@ GUIDE = """\
     min PR får rødt bygg / konflikt → fleet-pr-<id>-fix: merger target inn, fikser, pusher. Ingen
                     force-push, svarer ikke i tråder. Én gang per commit, maks {tries} forsøk, så «⛔ ga opp».
     min PR får kommentar (aktiv tråd der siste ord ikke er mitt; trigger «comments») → samme fix-agent:
-                    fikser og pusher, svarene skrives som utkast (`wr draft <id>`, m → p poster).
+                    fikser og pusher, svarene skrives som utkast (`wr draft <id>`, enter → p poster).
                     Én runde per ny kommentar — min egen push starter ingen ny; gir ikke opp, heller ikke
                     når fix-forsøkene på bygg/konflikt er brukt opp.
   Kjører utløpte bygg på nytt (trigger «expired»): min PR med utløpt bygg (grønt, men main har flyttet seg) → requeue av byggpolicyen
@@ -4057,16 +4063,16 @@ GUIDE = """\
     Issue/Bug tildelt meg i To Do uten triage-tag (og ikke wayfinder) → `wi triage <id> --save` i
                     bakgrunnen, maks 2 om gangen, én gang per item. Bare et forslag i ~/.cache/wi/triage —
                     skriver ingenting i ADO. Linja: 🔍 … triagerer, så 🚀 agent-klar · 👤 for meg · ❓ trenger info · 🧭 bør bli kart;
-                    m → t viser forslaget og y skriver det. Holder ikke agentplass, ingen {backlog} t-grense.
+                    enter → t viser forslaget og y skriver det. Holder ikke agentplass, ingen {backlog} t-grense.
   Ikke: rødt bygg på draft (konflikt fikses) · PRer der jeg har en egen agent jeg har brukt etter hendelsen · hendelser eldre enn
   {backlog} t (helg teller ikke; review regnes fra da fleet først så meg som reviewer) · utenfor {hours} {days} — da i kø til arbeidstid starter.
   Maks {par} fleet-agenter kjører samtidig (mine teller med); resten «⏳ i kø», fix før review.
   En agent som har stått ⏸ over {blocked} min (transkriptet urørt) er ferdig med turen og venter
                     på meg — den teller ikke, så køen går videre. Det samme gjelder en ▶ som har vært stille
                     over {stuck} min: den henger. Linja viser hvor lenge: «⏸ fix blocked 5d».
-  Linja: ⏳ i kø / venter til 07:00 · 🤖 feilet: … · ⛔ ga opp · 🔕 auto av · 💤 for gammel (m → n).
+  Linja: ⏳ i kø / venter til 07:00 · 🤖 feilet: … · ⛔ ga opp · 🔕 auto av · 💤 for gammel (enter → n).
   Mine PRer: mens en agent jobber (eller står i kø) blir konflikt/bygg/💬 én «🤖 3» (hvor mange).
-  Demping (m → z) huskes til raden er borte fra lista; av/på (A) gjelder økta, utenfor arbeidstid (A → u) 1 t.
+  Demping (enter → z) huskes til raden er borte fra lista; av/på (A) gjelder økta, utenfor arbeidstid (A → u) 1 t.
   Konfig: {config}   tilstand: {state}
 
 {b}OPPRYDDING{r}  {d}(automatisk i lista; --no-clean slår av){r}
@@ -4091,7 +4097,7 @@ GUIDE = """\
   på remote eller PR-en fullført) — {d}-d{r} sletter dem etter [y/N]. Brancher med commits bare her beholdes.
   Foreldreløse agenter som er ferdige (done/failed) fjernes også ({d}claude rm{r}) når PR-en er borte
   eller work itemet er Done, og transkriptet har stått urørt {grace} t. Kjørende og ⏸ røres ikke.
-  Det som står i veien listes under «Foreldreløst» med grunnen; enter/m → f rydd likevel.
+  Det som står i veien listes under «Foreldreløst» med grunnen; enter → f rydd likevel.
 
 {b}FOR CLAUDE{r}
   Lista skrives hvert {write}. sekund til

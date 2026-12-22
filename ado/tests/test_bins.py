@@ -642,3 +642,42 @@ def test_fleet_finish_fix_removes_session_worktree_and_branch_when_pushed(tmp_pa
     (tree / "wip.txt").unlink()
     line = fleet.finish_fix(m)
     assert removed == ["s1"] and not tree.exists() and "lokal branch feat/1-x" in line
+
+
+def test_fleet_enter_shows_every_action_with_the_rows_agent_on_top(monkeypatch):
+    """enter twice starts the row's agent, and no key means two things."""
+    from types import SimpleNamespace as N
+    from ado import load
+    fleet = load("fleet")
+    monkeypatch.setattr(fleet.wr, "load_draft", lambda id: {"vote": "wait", "comments": []})
+    monkeypatch.setattr(fleet, "pushed_since", lambda r: ("a", "b"))
+    monkeypatch.setattr(fleet, "untriaged", lambda x: isinstance(x, fleet.Work))
+    started = []
+    monkeypatch.setattr(fleet, "launch", lambda x, *a: started.append(x) or "")
+    pilot = N(lock=True, load=lambda: {"muted": []})
+    base = dict(id=7, title="t", key="fleet-pr-7", url="u", repo="r", project="P", source="s", target="main", who="x",
+                items={9}, threads=0, votes=[], waiting=[], group=None, go=None)
+
+    def row(cls, **kw):
+        x = cls.__new__(cls)
+        x.__dict__.update(base, **kw)
+        return x
+
+    pr = N(expired=True, conflicts=False, done_at={}, builds=[], policies=[], raw={}, draft=False)
+    mine, review = row(fleet.Mine, pr=pr, role="fix"), row(fleet.Review, pr=pr, vote=0, role="review")
+    work = row(fleet.Work, key="fleet-wi-7", prs=[], trees=[("/a", "/b")], children=[], parent=None, status=None,
+               it=N(id=7, title="t", type="Bug", state="To Do", kind=None, tags=[], assignee=None, url="u"))
+    for cls, p in ((fleet.Work, {"kind": "item", "decision": False, "skill": "/implement", "next": None,
+                                 "prompt": "/implement 7", "type": "Bug", "state": "To Do"}),
+                   (fleet.Mine, {"todo": [], "failing": []})):
+        for k, v in p.items():
+            monkeypatch.setattr(cls, k, v, raising=False)
+    for x, top in ((mine, "f"), (review, "g"), (work, "g")):
+        _, opts = fleet.row_menu(x, pilot, {})
+        keys = [o[0] for o in opts]
+        assert keys[0] == top and len(set(keys)) == len(keys), keys
+        assert {"o", "e", "z", "n"} <= set(keys)
+        assert not opts[0][3]
+        opts[0][2]()
+        assert started.pop() is x
+    assert fleet.row_menu(review, pilot, {"fleet-pr-7-review": "done"})[1][0][3]  # one is there already: asks first
