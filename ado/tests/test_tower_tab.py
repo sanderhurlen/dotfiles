@@ -114,16 +114,22 @@ def test_menus_have_the_usual_action_on_top_and_one_key_each(fleet, add):
     assert tidy[3]  # many at once: asks first
 
 
-def test_blocked_agent_waits_for_me_unless_its_draft_is_the_row(fleet, monkeypatch):
+def test_blocked_agents_stay_in_the_fleet_tab_their_drafts_do_not(fleet, monkeypatch):
     r = type("R", (), {"id": 7, "key": "fleet-pr-7", "title": "t", "url": "u"})()
     s = fleet.Snapshot(agents_={"fleet-pr-7-review": "blocked", "fleet-wi-9-go": "blocked", "fleet-wi-8-go": "working"})
-    s.mine, s.ids = [r], {"fleet-wi-9-go": "abc"}
-    s.events = {"fleet-wi-9-go": {"msg": "beholde  policy?"}}
+    s.mine = [r]
     monkeypatch.setattr(fleet.wr, "load_draft", lambda id: {"vote": "wait", "comments": []})
     t = turn(fleet, s)
-    assert [x.id for x in t.ready] == [7]
-    w, = t.waiting
-    assert (w.name, w.sid) == ("fleet-wi-9-go", "abc") and "beholde policy?" in fleet.plain(fleet.turn_row(w))
+    assert [x.id for x in t.ready] == [7] and t.waiting == []
+
+
+def test_row_says_when_the_draft_is_missing(fleet, add):
+    add("mail", "Uten")
+    add("mail", "Klar", draft="hei")
+    add("mail", "Brev", category="info")
+    t = turn(fleet)
+    says = lambda p: "mangler utkast" in fleet.plain(fleet.turn_row(p))
+    assert [says(p) for p in t.waiting + t.ready + t.info.posts] == [True, False, False]
 
 
 def test_state_files_say_how_many_never_what(fleet, add, tmp_path):

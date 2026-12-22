@@ -2603,20 +2603,11 @@ class Drafted:
         return subprocess.run(["open", self.url]) and ""
 
 
-class Waiting:
-    """An agent that waits for me. sid: the short id `claude attach` takes."""
-    finished = False  # for end(): stop it first
-
-    def __init__(self, name, sid, title, text, sec):
-        self.name, self.sid, self.id, self.key = name, sid, sid, f"tur-agent-{name}"
-        self.title, self.text, self.sec, self.url = title, text, sec, None
-
-    def open(self):
-        if not self.sid:
-            raise RuntimeError(f"{self.name}: fant ikke økta")
-        if subprocess.run([ATTACH_SH, self.sid], capture_output=True).returncode:
-            raise RuntimeError(f"kunne ikke åpne et vindu — kjør `claude attach {self.sid}`")
-        return ""
+def open_agent(name, sid):
+    """sid: the short id `claude attach` takes."""
+    if subprocess.run([ATTACH_SH, sid], capture_output=True).returncode:
+        raise RuntimeError(f"{name}: kunne ikke åpne et vindu — kjør `claude attach {sid}`")
+    return ""
 
 
 class Info:
@@ -2629,7 +2620,8 @@ class Info:
 
 
 class Turn:
-    """What waits for me: urgent, ready (a draft to go through), waiting (an answer from me)."""
+    """What waits for me: urgent, ready (a draft to go through), waiting (an answer from me).
+    Agents that wait are in the fleet tab only."""
     def __init__(self, urgent=(), ready=(), waiting=(), info=(), errors=()):
         self.urgent, self.ready, self.waiting = list(urgent), list(ready), list(waiting)
         self.info, self.errors = Info(list(info)), list(errors)
@@ -2668,12 +2660,6 @@ def my_turn(snap, inn, errors=None):
         if d and not d.get("posted") and r.id not in drafted:
             drafted.add(r.id)
             t.ready.append(Drafted(r, d))
-    titles = row_titles(snap)
-    for name, st in snap.agents.items():
-        key = owner(name)
-        if st == "blocked" and not any(key == f"fleet-pr-{i}" for i in drafted):  # its draft is the row then
-            text = " ".join(((snap.events.get(name) or {}).get("msg") or "").split())
-            t.waiting.append(Waiting(name, snap.ids.get(name), titles.get(key, name), text, snap.quiet.get(name)))
     return t
 
 
@@ -2682,23 +2668,19 @@ def turn_row(x):
     if isinstance(x, Post):
         s = x.s
         chip = ("✗ " + fit(s.feil, 40), "red") if s.feil else ("✗ triage feilet", "red") if s.triage_feil \
-            else ("✎ skriver", "cyan") if s.skriver or s.bestilt == "utkast" else ("utkast", "green") if s.utkast else None
+            else ("✎ skriver", "cyan") if s.skriver or s.bestilt == "utkast" else ("utkast", "green") if s.utkast \
+            else ("mangler utkast", "yellow") if s.svar else None
         return [("◆ " if x.teams else "✉ ", "magenta" if x.teams else "blue"), (f"{fit(s.hvem, 16):<16}  ", hue(s.hvem)),
                 (x.title, "flex"), ("", "fill")] + ([("  ", None), chip] if chip else []) + [(f"  {post_age(x.at):>4}", "dim")]
-    if isinstance(x, Drafted):
-        return [("⇄ ", "green"), (f"{f'!{x.id}':<16}  ", "bold"), (x.title, "flex"), ("", "fill"),
-                (f"  {fit(wr.draft_line(x.draft), 40)}", "green"), (" " * 6, None)]
-    title = "venter på deg" if x.title == x.name else x.title  # its row isn't in the list
-    what = f"{title} — {x.text}" if x.text else title
-    return [("⏸ ", "yellow"), (f"{fit(x.name.removeprefix('fleet-'), 16):<16}  ", "bold"), (what, "flex"), ("", "fill")] \
-        + ([(f"  {span(x.sec):>4}", "dim")] if x.sec is not None else [])
+    return [("⇄ ", "green"), (f"{f'!{x.id}':<16}  ", "bold"), (x.title, "flex"), ("", "fill"),
+            (f"  {fit(wr.draft_line(x.draft), 40)}", "green"), (" " * 6, None)]
 
 
 def turn_lines(t, open_=()):
     """[(parts, row | None)] for the tab, like lines()."""
     out = [([("⚠ ", "yellow"), (e, "yellow")], None) for e in t.errors]
     for key, title, xs in (("urgent", "Haster", t.urgent), ("ready", "Utkast", t.ready),
-                           ("wait", "Venter på svar", t.waiting)):
+                           ("wait", "Du må svare", t.waiting)):
         if xs:
             out += [([], None)] if out else []
             out.append((section(key, title, len(xs)), None))
@@ -2748,16 +2730,13 @@ def turn_menu(x, pilot=None, agents_=None, snap=None):
         return (f"{len(x.posts)} til info", [("v", "vis / skjul", None, "fold")] + ([
             ("x", f"rydd de {n} foreslåtte", lambda: order(x.tidy, "arkiver", done=f"✓ rydder {n}"),
              f"Rydd {n} mail{'er' if n > 1 else ''} (lest, til Slettede elementer)?")] if n else []))
-    if isinstance(x, Waiting):
-        return (x.name, [("a", "åpne agenten", x.open, False), ("s", "stopp", lambda: stop(x), False),
-                         ("x", "fjern (stop + rm)", lambda: end(x), f"fjern {x.name}?")])
     if isinstance(x, Drafted):
         r = x.x
         _, rest = menu(r, pilot, agents_)
         ag = [n for n in (agents_ or {}) if owner(n) == r.key and snap and snap.ids.get(n)]
         return (f"!{r.id} {r.title[:50]}", [
             ("s", "se gjennom og post", lambda: go_through(r), "shell"),
-            *([("e", f"åpne agenten ({role_of(ag[0])})", Waiting(ag[0], snap.ids[ag[0]], "", "", None).open, False)]
+            *([("e", f"åpne agenten ({role_of(ag[0])})", lambda: open_agent(ag[0], snap.ids[ag[0]]), False)]
               if ag else []), *rest])
     s = x.s
     write = lambda text="": order([x], "utkast", text.strip(), "✎ skriver utkast")
@@ -3196,7 +3175,7 @@ def write_state(snap, everyone, open_=(), cur=None, msg="", done=False, turn=Non
     for parts, x in lines(snap, everyone, open_, done):
         screen.append(("> " if x is not None and x is cur else "  ") + plain(parts))
     if turn:
-        screen += ["", f"tower: {len(turn.urgent)} haster · {len(turn.ready)} utkast · {len(turn.waiting)} venter på svar"
+        screen += ["", f"tower: {len(turn.urgent)} haster · {len(turn.ready)} utkast · {len(turn.waiting)} må besvares"
                        f" · {len(turn.info.posts)} til info (innholdet vises bare i fleet)"]
     if msg:
         screen += ["", msg]
@@ -3910,10 +3889,10 @@ GUIDE = """\
 
 {b}ORG{r}  {org} (alle prosjekter)
 
-{b}TOWER{r}  {d}(tab bytter mellom fleet, lista under, og tower, det som venter på meg; navnet i toppen sier hvor jeg er){r}
+{b}TOWER{r}  {d}(tab bytter mellom fleet, lista under, og tower, mail, Teams og utkast som venter på meg; navnet i toppen sier hvor jeg er){r}
   Haster         det triagen til tower sier haster, mail og Teams
   Utkast         klare til å gå gjennom: ✉ mail, ◆ Teams, ⇄ PR (review eller svar i trådene mine)
-  Venter på svar ✉ mail og ◆ Teams uten utkast · ⏸ agenter som venter
+  Du må svare    ✉ mail og ◆ Teams der noen venter på deg og utkastet mangler, skrives eller feilet
                  Teams vises først når noen har ventet 1 time, unntatt når det haster eller jeg har bedt om utkastet
   til info       nederst, foldet (→/← eller space): mail som ikke trenger svar; enter → x rydder de foreslåtte
   enter          valg for raden, det vanligste øverst (↵):
@@ -3921,7 +3900,6 @@ GUIDE = """\
                    Teams    o åpne chatten; med utkast i en 1:1 står teksten ferdig i skrivefeltet, i en gruppe
                             kopieres den · w/i skriv utkast · a ferdig (til neste melding) · u utsett
                    PR       s se gjennom, så [y/N] post · e åpne agenten · resten som i fleet
-                   agent    a åpne den · s stopp · x fjern
   o              åpner der jeg svarer. Fleet sender aldri mail eller Teams-meldinger.
   Fleet kjører `tower motor` i bakgrunnen: den henter, triagerer, skriver og lærer av svarene. Den stopper med fleet.
   Sluttet innloggingen å virke: `tower login`. Fleet leser tower.db og bestiller det jeg velger. Kommer det en ny
