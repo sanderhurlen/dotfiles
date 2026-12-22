@@ -65,6 +65,7 @@ class Sak:
     triage_feil: str | None
     utkast: str | None  # teksten når den er klar for siste Melding, med min redigering
     skriver: bool
+    bedt: bool  # jeg har bedt om utkastet for siste Melding, det kom ikke av seg selv
     kladd: str | None  # lenke til Kladden i Outlook
     feil: str | None  # utkastet, eller siste bestilling, feilet
     bestilt: str | None  # handlingen tower ikke har utført ennå
@@ -123,7 +124,9 @@ def _sak(r: sqlite3.Row, versjoner: list[sqlite3.Row], b: sqlite3.Row | None, n�
         rydd=triagert and bool(r["rydd"]), sammendrag=(r["sammendrag"] or "") if triagert else "",
         triage_feil=r["triage_feil"] if r["triage_melding_id"] == siste else None,
         utkast=(klar["redigert"] if klar["redigert"] is not None else klar["tekst"]) if klar else None,
-        skriver=bool(nyest) and nyest["status"] == "genererer", kladd=klar["lenke"] if klar else None, feil=feil,
+        skriver=bool(nyest) and nyest["status"] == "genererer",
+        bedt=bool(nyest and nyest["instruks"] or b and b["handling"] == "utkast" and b["melding_id"] == siste),
+        kladd=klar["lenke"] if klar else None, feil=feil,
         bestilt=b["handling"] if b and b["status"] == VENTER and b["melding_id"] == siste else None)
 
 

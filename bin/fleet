@@ -37,8 +37,7 @@
 # default ~/visense), else in the first root. Named for what they work on and their role:
 # fleet-wi-<id>-<role> / fleet-pr-<id>-<role> (fleet-pr-7012-fix, fleet-pr-6966-review), so every
 # agent on a PR or work item shows on its row and goes when it does.
-# Two tabs (tab key): «Min tur», what waits for me — mail and Teams from tower, drafts, triage proposals, agents —
-# and «Arbeid», the list. Mail and Teams text is never written to screen.txt/state.json, only counts.
+# Two tabs (tab key): «fleet», the list, and «tower», what waits for me — mail and Teams, PR drafts, agents. Mail and Teams text is never written to screen.txt/state.json, only counts.
 # TUI: ? what fleet does · ↑↓/jk move · m actions for the row · enter start agent (pick prompt, or type one) · →/← unfold/fold a map, spec or iteration · o open · a all PRs · ←/→ in the PR list: reviewed PRs · A autopilot · J launchd jobs · r refresh · q quit
 
 import argparse
@@ -2492,7 +2491,7 @@ def menu(x, pilot=None, agents_=None):
         ("o", "åpne i nettleser", lambda: subprocess.run(["open", x.url]) and "", False)])
 
 
-# ── min tur ─────────────────────────────────────────────────────────────────
+# ── tower ───────────────────────────────────────────────────────────────────
 # The other tab: everything that waits for me, whatever it comes from. Mail and Teams are tower's: fleet reads
 # them from tower.db and orders what I choose there (tower/innboks.py), tower does it. What a message says stays
 # in this terminal: screen.txt and state.json only get the counts.
@@ -2554,16 +2553,6 @@ class Drafted:
         return subprocess.run(["open", self.url]) and ""
 
 
-class Triaged:
-    """An untriaged work item with a proposal I haven't answered."""
-    def __init__(self, w, proposal):
-        self.x, self.proposal, self.id, self.key = w, proposal, w.id, f"tur-{w.key}"
-        self.title, self.url = w.title, w.url
-
-    def open(self):
-        return subprocess.run(["open", self.url]) and ""
-
-
 class Waiting:
     """An agent that waits for me. sid: the short id `claude attach` takes."""
     finished = False  # for end(): stop it first
@@ -2590,7 +2579,7 @@ class Info:
 
 
 class Turn:
-    """What waits for me: urgent, ready (a draft or proposal to go through), waiting (an answer from me)."""
+    """What waits for me: urgent, ready (a draft to go through), waiting (an answer from me)."""
     def __init__(self, urgent=(), ready=(), waiting=(), info=(), errors=()):
         self.urgent, self.ready, self.waiting = list(urgent), list(ready), list(waiting)
         self.info, self.errors = Info(list(info)), list(errors)
@@ -2609,10 +2598,11 @@ def my_turn(snap, inn):
         p = Post(s)
         if s.haster:
             t.urgent.append(p)
+        elif p.teams and not s.bedt and now - p.at.timestamp() < TEAMS_WAIT:
+            continue  # also when tower has a draft ready: I may well be answering right now
         elif s.utkast:
             t.ready.append(p)
-        elif s.triage_feil or s.skriver or s.bestilt or s.feil or s.svar and (
-                not p.teams or now - p.at.timestamp() >= TEAMS_WAIT):
+        elif s.triage_feil or s.skriver or s.bestilt or s.feil or s.svar:
             t.waiting.append(p)
         elif s.triagert and not s.svar and not p.teams:
             t.info.posts.append(p)
@@ -2628,10 +2618,6 @@ def my_turn(snap, inn):
         if d and not d.get("posted") and r.id not in drafted:
             drafted.add(r.id)
             t.ready.append(Drafted(r, d))
-    for w in snap.items:
-        rec = wi.triage_record(w.id) if untriaged(w) else None
-        if rec and not rec.get("applied"):
-            t.ready.append(Triaged(w, rec["proposal"]))
     titles = row_titles(snap)
     for name, st in snap.agents.items():
         key = owner(name)
@@ -2652,10 +2638,6 @@ def turn_row(x):
     if isinstance(x, Drafted):
         return [("⇄ ", "green"), (f"{f'!{x.id}':<16}  ", "bold"), (x.title, "flex"), ("", "fill"),
                 (f"  {fit(wr.draft_line(x.draft), 40)}", "green"), (" " * 6, None)]
-    if isinstance(x, Triaged):
-        label, tone, _ = ROUTE[x.proposal["route"]]
-        return [("🧭 ", None), (f"{f'#{x.id}':<16}  ", "bold"), (x.title, "flex"), ("", "fill"), (f"  {label}", tone),
-                (" " * 6, None)]
     title = "venter på deg" if x.title == x.name else x.title  # its row isn't in the list
     what = f"{title} — {x.text}" if x.text else title
     return [("⏸ ", "yellow"), (f"{fit(x.name.removeprefix('fleet-'), 16):<16}  ", "bold"), (what, "flex"), ("", "fill")] \
@@ -2665,7 +2647,7 @@ def turn_row(x):
 def turn_lines(t, open_=()):
     """[(parts, row | None)] for the tab, like lines()."""
     out = [([("⚠ ", "yellow"), (e, "yellow")], None) for e in t.errors]
-    for key, title, xs in (("urgent", "Haster", t.urgent), ("ready", "Klart til deg", t.ready),
+    for key, title, xs in (("urgent", "Haster", t.urgent), ("ready", "Utkast", t.ready),
                            ("wait", "Venter på svar", t.waiting)):
         if xs:
             out += [([], None)] if out else []
@@ -2710,7 +2692,7 @@ def go_through(r):
 
 
 def turn_menu(x, pilot=None, agents_=None, snap=None):
-    """Like menu(), for a row in «Min tur»; the top one is what I usually do."""
+    """Like menu(), for a row in the tower tab; the top one is what I usually do."""
     if isinstance(x, Info):
         n = len(x.tidy)
         return (f"{len(x.posts)} til info", [("v", "vis / skjul", None, "fold")] + ([
@@ -2727,8 +2709,6 @@ def turn_menu(x, pilot=None, agents_=None, snap=None):
             ("s", "se gjennom og post", lambda: go_through(r), "shell"),
             *([("e", f"åpne agenten ({role_of(ag[0])})", Waiting(ag[0], snap.ids[ag[0]], "", "", None).open, False)]
               if ag else []), *rest])
-    if isinstance(x, Triaged):
-        return menu(x.x, pilot, agents_)
     s = x.s
     write = lambda text="": order([x], "utkast", text.strip(), "✎ skriver utkast")
     busy = s.skriver or s.bestilt
@@ -3166,7 +3146,7 @@ def write_state(snap, everyone, open_=(), cur=None, msg="", done=False, turn=Non
     for parts, x in lines(snap, everyone, open_, done):
         screen.append(("> " if x is not None and x is cur else "  ") + plain(parts))
     if turn:
-        screen += ["", f"Min tur: {len(turn.urgent)} haster · {len(turn.ready)} klart · {len(turn.waiting)} venter på svar"
+        screen += ["", f"tower: {len(turn.urgent)} haster · {len(turn.ready)} utkast · {len(turn.waiting)} venter på svar"
                        f" · {len(turn.info.posts)} til info (innholdet vises bare i fleet)"]
     if msg:
         screen += ["", msg]
@@ -3199,7 +3179,7 @@ def write_state(snap, everyone, open_=(), cur=None, msg="", done=False, turn=Non
                            for m in snap.mine],
         "orphanAgents": [{"name": o.name, "id": o.sid, "state": o.state, "cwd": o.cwd,
                           "remove": f"fleet prune --id {o.sid}"} for o in snap.orphans],
-        "myTurn": {"urgent": len(turn.urgent), "ready": len(turn.ready), "waiting": len(turn.waiting),
+        "myTurn": {"urgent": len(turn.urgent), "drafts": len(turn.ready), "waiting": len(turn.waiting),
                    "info": len(turn.info.posts)} if turn else None,
         "agents": snap.agents,
         "agentIdleSeconds": {n: round(v) for n, v in snap.quiet.items()},
@@ -3315,10 +3295,10 @@ def tui(scr, a):
         return pairs.get((c, -1), 0) | (curses.A_BOLD if bold else 0)
 
     def brand(t, w, sailing, fresh):
-        """«～≈∼⛵≈～ fleet»: the boat sails across while fetching; when new data is in (fresh: when),
+        """«～≈∼⛵≈～ fleet» (or tower, the tab it's on): the boat sails across while fetching; when new data is in (fresh: when),
         the waves roll and a glint sweeps over the name once. t stands still in between. Returns the x after it."""
         if not rich:
-            put(0, 0, " ⛵ fleet ", w - 1, look("b-title"))
+            put(0, 0, f" ⛵ {tab} ", w - 1, look("b-title"))
             return 10
         sea = SEA_W
         boat = 1 + (int(t * 3) % (sea - 3) if sailing else round((math.sin(t * 0.5) + 1) / 2 * (sea - 4)))
@@ -3334,7 +3314,7 @@ def tui(scr, a):
             x += 1
         x += 1
         glint = (t - fresh) * 4 - 1  # passes the five letters in ~1.5 s, then rests
-        for i, ch in enumerate("fleet"):
+        for i, ch in enumerate(tab):
             d = abs(i - glint)
             put(0, x + i, ch, w - 1 - x - i, ink(GLINT[min(len(GLINT) - 1, int(d))], True))
         return x + 5
@@ -3347,7 +3327,7 @@ def tui(scr, a):
     pop = None  # open menu: (title, options), see menu()
     edit = None  # prompt being typed: [label, text, launch(text), confirm question | False]
     loading = True
-    tab, saved = None, {}  # "tur" | "arbeid", None until the first data decides; the other tab's (key, sel, top)
+    tab, saved = "fleet", {}  # "fleet" | "tower"; the other tab's (key, sel, top)
     inn, inn_at = innboks.Innboks(), 0.0  # tower's mail and Teams, read every second
     pilot = Pilot(on=not a.no_autopilot)
     if pilot.error:
@@ -3442,9 +3422,7 @@ def tui(scr, a):
                 if "locked" not in str(e):  # tower writes: keep what we have, read again in a second
                     inn = innboks.Innboks(feil=(f"tower.db: {e}",), finnes=True)
         turn = my_turn(s, inn)
-        if tab is None and s.at:
-            tab = "tur" if turn.n else "arbeid"
-        ls = turn_lines(turn, open_) if tab == "tur" else lines(s, a.all, open_, a.reviewed)
+        ls = turn_lines(turn, open_) if tab == "tower" else lines(s, a.all, open_, a.reviewed)
         rows = [x for _, x in ls if x is not None]
         keys_ = [x.key for x in rows]
         sel = keys_.index(key) if key in keys_ else max(0, min(sel, len(rows) - 1))
@@ -3452,7 +3430,7 @@ def tui(scr, a):
         key = cur.key if cur else None
         view = (s.at, tab, turn.n, key, msg, a.all, a.reviewed, tuple(sorted(open_, key=str)))
         if time.time() - written >= WRITE or view != shown:
-            write_state(s, a.all, open_, cur if tab != "tur" else None, msg, a.reviewed, turn)
+            write_state(s, a.all, open_, cur if tab != "tower" else None, msg, a.reviewed, turn)
             written, shown = time.time(), view
 
         h, w = scr.getmaxyx()
@@ -3463,10 +3441,6 @@ def tui(scr, a):
         if loading or now - fresh < ANIM:
             still = now  # animate; otherwise the title holds its last frame
         bx = brand(still, w, loading, fresh)
-        for name, label in (("tur", f" Min tur {turn.n} " if turn.n else " Min tur "), ("arbeid", " Arbeid ")):
-            tone = "b-item" if tab == name else "red" if name == "tur" and turn.urgent else "dim"
-            put(0, bx + 2, label, w - 3 - bx, look(tone))
-            bx += 2 + len(label)
         head = f"  {s.autohead} " if s.autohead else ""  # fetching: the boat sails
         put(0, bx, head, w - 1 - bx, curses.A_BOLD)
         if s.error:
@@ -3504,8 +3478,8 @@ def tui(scr, a):
                 put(by + n, bx, line_, w - 1 - bx, pal["cyan"] if n in (0, len(opts) + 1) else 0)
             for n, (k_, _, _, _) in enumerate(opts, 1):  # the top one is also enter: shown as ↵
                 put(by + n, bx + 3, "↵" if n == 1 else k_, 1, pal["yellow"] | curses.A_BOLD)
-        keys = "↑↓ flytt · enter valg · o åpne · tab arbeid · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "tur" else \
-            f"tab min tur · ↑↓ flytt · m valg · enter start agent · →/← fold ut/inn kart/spec/iterasjon · o åpne · a {'mine' if a.all else 'alle'} PRer · A autopilot · J jobber · ? hjelp · r oppdater · q avslutt" \
+        keys = "↑↓ flytt · enter valg · o åpne · tab fleet · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "tower" else \
+            f"tab tower{f' ({turn.n})' if turn.n else ''} · ↑↓ flytt · m valg · enter start agent · →/← fold ut/inn kart/spec/iterasjon · o åpne · a {'mine' if a.all else 'alle'} PRer · A autopilot · J jobber · ? hjelp · r oppdater · q avslutt" \
                f"  ·  {short(OUT)}/screen.txt"
         if edit:
             put(h - 1, 0, f"{edit[0]}: {edit[1]}"[-(w - 2):] + "█", w - 1, pal["cyan"] | curses.A_BOLD)
@@ -3597,9 +3571,9 @@ def tui(scr, a):
         elif k in (ord("G"), curses.KEY_END):
             sel = len(rows) - 1
         elif k == 9:
-            switch("arbeid" if tab == "tur" else "tur")
+            switch("fleet" if tab == "tower" else "tower")
             continue
-        elif k == ord("a") and tab != "tur":
+        elif k == ord("a") and tab != "tower":
             a.all = not a.all
             wake.set()
         elif k == ord("r"):
@@ -3623,7 +3597,7 @@ def tui(scr, a):
                 msg, err = str(e), True
         elif not cur:
             continue
-        elif tab == "tur":
+        elif tab == "tower":
             if k in (10, 13, curses.KEY_ENTER, ord("m")):
                 pop = turn_menu(cur, pilot, s.agents, s)
             elif isinstance(cur, Info) and k in (ord(" "), curses.KEY_RIGHT, curses.KEY_LEFT, ord("h"), ord("l")):
@@ -3886,23 +3860,23 @@ GUIDE = """\
 
 {b}ORG{r}  {org} (alle prosjekter)
 
-{b}MIN TUR{r}  {d}(tab bytter mellom Min tur og Arbeid; fleet starter her når noe venter){r}
+{b}TOWER{r}  {d}(tab bytter mellom fleet, lista under, og tower, det som venter på meg; navnet i toppen sier hvor jeg er){r}
   Haster         det triagen til tower sier haster, mail og Teams
-  Klart til deg  utkast og forslag å gå gjennom: ✉ mail og ◆ Teams, ⇄ PR-utkast, 🧭 triageforslag
-  Venter på svar ✉ mail uten utkast · ◆ Teams der noen har ventet over 1 time · ⏸ agenter som venter
+  Utkast         klare til å gå gjennom: ✉ mail, ◆ Teams, ⇄ PR (review eller svar i trådene mine)
+  Venter på svar ✉ mail og ◆ Teams uten utkast · ⏸ agenter som venter
+                 Teams vises først når noen har ventet 1 time, unntatt når det haster eller jeg har bedt om utkastet
   til info       nederst, foldet (→/← eller space): mail som ikke trenger svar; enter → x rydder de foreslåtte
   enter          valg for raden, det vanligste øverst (↵):
                    mail     o åpne (kladden) i Outlook · w skriv utkast · i med instruks · a avvis · u utsett · x rydd
                    Teams    o åpne chatten; med utkast i en 1:1 står teksten ferdig i skrivefeltet, i en gruppe
                             kopieres den · w/i skriv utkast · a ferdig (til neste melding) · u utsett
-                   PR       s se gjennom, så [y/N] post · e åpne agenten · resten som i Arbeid
-                   triage   som i Arbeid (t viser forslaget, y skriver til ADO)
+                   PR       s se gjennom, så [y/N] post · e åpne agenten · resten som i fleet
                    agent    a åpne den · s stopp · x fjern
   o              åpner der jeg svarer. Fleet sender aldri mail eller Teams-meldinger.
   Tower må kjøre: den henter, triagerer og skriver. Fleet leser tower.db og bestiller det jeg velger. Kommer det en ny
   melding i mellomtiden, gjøres det ikke. screen.txt og state.json får bare antall, aldri innhold.
 
-{b}LISTA (ARBEID){r}
+{b}FLEET, LISTA{r}
   Work items   tildelt meg, state To Do eller Doing. Doing først (●, To Do ○), så ▸/▾ på kart/spec. Tickets: ○ ledig ▶ tatt ⏸ blokkert ✓ done.
                Først nåværende sprint (eller kart/spec/Issue med en task av meg i den).
                Andre iterasjoner nederst, over de fjernede: én grå rad per iterasjon i datorekkefølge, «ingen sprint»

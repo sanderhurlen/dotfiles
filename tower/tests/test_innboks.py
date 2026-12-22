@@ -46,7 +46,7 @@ async def test_mail_får_utkast_av_seg_selv_teams_bare_når_jeg_ber(config):
         a.pulser()
         i = les(config.db, NÅ)
         assert i.lever and not i.feil
-        assert all(s.utkast for s in i.saker if s.kanal == "mail")
+        assert all(s.utkast and not s.bedt for s in i.saker if s.kanal == "mail")
         teams = [s for s in i.saker if s.kanal == "teams"]
         assert teams and not any(s.utkast or s.skriver for s in teams)
         s, før = teams[0], len(r.utkast_kall)
@@ -57,7 +57,7 @@ async def test_mail_får_utkast_av_seg_selv_teams_bare_når_jeg_ber(config):
         await a.utfør_bestillinger()
         await ro(a, pilot)
         s = next(x for x in les(config.db, NÅ).saker if x.id == s.id)
-        assert s.utkast and not s.bestilt and len(r.utkast_kall) == før + 1
+        assert s.utkast and s.bedt and not s.bestilt and len(r.utkast_kall) == før + 1
         assert "si ja" in r.utkast_kall[-1]
 
 
@@ -128,6 +128,6 @@ def test_uten_puls_sier_fleet_ifra_og_bestiller_ikke(config):
     assert les(config.db, NÅ).feil == ("mail: Graph 401",)
 
 
-def test_auto_utkast_er_bare_mail_når_config_ikke_sier_noe(tmp_path):
+def test_auto_utkast_er_begge_kanaler_når_config_ikke_sier_noe(tmp_path):
     (tmp_path / "config.json").write_text("{}")
-    assert last(tmp_path).auto_utkast == ("mail",)
+    assert last(tmp_path).auto_utkast == ("mail", "teams")

@@ -1,4 +1,4 @@
-"""Fleet's «Min tur» tab: what lands where, what a row can do, and that nobody's messages reach the state files."""
+"""Fleet's tower tab: what lands where, what a row can do, and that nobody's messages reach the state files."""
 
 import datetime
 import json
@@ -63,6 +63,15 @@ def test_rows_land_by_what_i_have_to_do(fleet, add):
     assert (who(t.info.posts), len(t.info.tidy), t.n) == (["Brev"], 1, 4)
 
 
+def test_a_draft_tower_wrote_by_itself_waits_the_hour_too_one_i_asked_for_does_not(fleet, add):
+    add("teams", "Fersk", minutes=5, draft="ja")
+    add("teams", "Ventet", minutes=90, draft="ja")
+    add("teams", "Bedt", minutes=5, draft="ja")
+    with sqlite3.connect(fleet.tower_db()) as c:
+        c.execute("UPDATE utkast SET instruks = 'si ja' WHERE trad = 'teams:Bedt'")
+    assert who(turn(fleet).ready) == ["Ventet", "Bedt"]
+
+
 def test_ordered_row_is_gone_at_once_and_back_when_tower_could_not(fleet, add):
     add("mail", "Klar", draft="hei")
     p, = turn(fleet).ready
@@ -78,9 +87,9 @@ def test_teams_draft_opens_filled_in_only_in_a_one_to_one(fleet, add, monkeypatc
     ran = []
     monkeypatch.setattr(fleet.subprocess, "run", lambda cmd, **k: ran.append((cmd, k.get("input"))))
     text = "Ja & nei: æøå 100 % #1 + «x»\n\nHilsen"
-    add("teams", "En", draft=text, address="en@x.no")
-    add("teams", "Gruppe", draft=text)
-    add("teams", "Lang", draft="ø" * 2000, address="lang@x.no")
+    add("teams", "En", minutes=90, draft=text, address="en@x.no")
+    add("teams", "Gruppe", minutes=90, draft=text)
+    add("teams", "Lang", minutes=90, draft="ø" * 2000, address="lang@x.no")
     posts = {p.s.hvem: p for p in turn(fleet).ready}
     posts["En"].open()
     (cmd, _), = ran
@@ -123,7 +132,7 @@ def test_state_files_say_how_many_never_what(fleet, add, tmp_path):
     fleet.write_state(fleet.Snapshot(at=1), False, turn=turn(fleet))
     text = "".join(f.read_text() for f in (tmp_path / "out").iterdir())
     assert json.loads((tmp_path / "out" / "state.json").read_text())["myTurn"] == {
-        "urgent": 1, "ready": 1, "waiting": 0, "info": 0}
+        "urgent": 1, "drafts": 1, "waiting": 0, "info": 0}
     assert not any(x in text for x in ("hemmelig", "utkasttekst", "Klar\"", "Brann"))
 
 

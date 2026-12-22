@@ -19,7 +19,7 @@ STANDARD = {
     "poll_sekunder": 2,
     "modell": "sonnet",
     "kilder": ["~/visense"],
-    "auto_utkast": ["mail"],
+    "auto_utkast": ["mail", "teams"],
 }
 
 
@@ -39,8 +39,8 @@ class Config:
     synk_sekunder: float = 60
     kilder: tuple[Path, ...] = ()  # Utkast-agenten kan lese her (og i Kunnskapsbasen) ved regenerering med instruks
 
-    # Kanaler der triagens «svar» gir et Utkast av seg selv, og Kuratoren lærer av svarene mine. Teams er ute som
-    # standard: svarene der er få ord, så et Utkast lages bare når jeg ber om det.
+    # Kanaler der triagens «svar» gir et Utkast av seg selv, og Kuratoren lærer av svarene mine. I en
+    # kanal som ikke står her, lages et Utkast bare når jeg ber om det.
     auto_utkast: tuple[str, ...] = ("mail", "teams")
 
     def dager_for(self, kanal: str) -> int:
