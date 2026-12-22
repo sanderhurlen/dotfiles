@@ -3138,6 +3138,8 @@ def lines(snap, everyone, open_=(), done=False):
         out.append(([("  ingen", "dim")], None))
     for label, dates, ws in by_iteration(later):  # the rest, at the bottom over the released ones: folded, grey
         g = Iteration(label, dates, ws)
+        for w in ws:
+            w.iteration = g  # folded too: open_rows() marks the header then
         out.append((iteration_row(snap, g, g.id not in open_), g))
         if g.id in open_:
             for w in ws:
@@ -3399,18 +3401,18 @@ end tell
 
 
 def titles():
-    """The titles of the terminals on screen in Ghostty (each window's selected tab). A Claude session's is its
-    name, also when it's opened inside `claude agents`; the agent view itself is «claude agents»."""
+    """The titles of the terminals on screen in Ghostty (each window's selected tab), None when they can't
+    be read. A Claude session's is its name, also when it's opened inside `claude agents`; the agent view
+    itself is «claude agents»."""
     try:
         r = subprocess.run(["osascript", "-e", TITLES], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
-        return []
-    return [l for l in r.stdout.splitlines() if l.strip()]
+        return None
+    return None if r.returncode else [l for l in r.stdout.splitlines() if l.strip()]
 
 
-def open_rows(snap, titles_, rows):
-    """Keys of the rows the sessions on screen are about. One that isn't shown gives what hides it: the
-    map/spec or iteration it's folded in, or the PR list's header when it's on the other side."""
+def linked_keys(snap, titles_):
+    """Keys of the rows the sessions on screen are about, shown or not."""
     want = set()
     for t in titles_:
         t = t.strip()
@@ -3418,6 +3420,38 @@ def open_rows(snap, titles_, rows):
             if n in snap.links:
                 want |= snap.links[n]
                 break
+    return want
+
+
+def open_folds(snap, titles_):
+    """What must be unfolded (as in the TUI's open_) for the work items the sessions on screen are about to
+    show: the map/spec a ticket is under, and the iteration outside the current sprint."""
+    keys = linked_keys(snap, titles_)
+    out, top = set(), {w.key for w in snap.items}
+    iters = {w.id: f"iter:{label}" for label, _, ws in by_iteration([w for w in snap.items if not w.current]) for w in ws}
+    for w in snap.items:
+        ticket = any(t.key in keys - top for t in w.children)  # one that's a row of its own needs no unfolding
+        if ticket:
+            out.add(w.id)
+        if (ticket or w.key in keys) and w.id in iters:
+            out.add(iters[w.id])
+    return out
+
+
+def follow(open_, auto, before, want, inside=()):
+    """(open_, auto) after the sessions on screen went from needing the folds before to want. auto: those
+    unfolded by this, folded again when no longer wanted, but not while the selected row is in it (inside).
+    What I fold or unfold myself stays: only newly wanted folds open, and only auto's close."""
+    auto = auto & open_
+    new = want - before - open_
+    gone = auto - want - set(inside)
+    return (open_ | new) - gone, (auto | new) - gone
+
+
+def open_rows(snap, titles_, rows):
+    """Keys of the rows the sessions on screen are about. One that isn't shown gives what hides it: the
+    map/spec or iteration it's folded in, or the PR list's header when it's on the other side."""
+    want = linked_keys(snap, titles_)
     shown = {x.key for x in rows}
     out = want & shown
     for key in want - shown:
@@ -3546,11 +3580,13 @@ def tui(scr, a, engine):
 
     threading.Thread(target=loader, daemon=True).start()
     on_screen = []  # titles(), read every second
+    auto, wanted, cur = set(), set(), None  # see follow()
 
     def watcher():
         nonlocal on_screen
         while True:
-            on_screen = titles()
+            now_ = titles()
+            on_screen = on_screen if now_ is None else now_
             time.sleep(1)
 
     if os.environ.get("TERM_PROGRAM") == "ghostty":
@@ -3619,6 +3655,11 @@ def tui(scr, a, engine):
                 if "locked" not in str(e):  # tower writes: keep what we have, read again in a second
                     inn = innboks.Innboks(feil=(f"tower.db: {e}",), finnes=True)
         turn = my_turn(s, inn, engine.errors(inn))
+        if s.at and not s.error:  # a failed fetch has no items: leave the folds as they are
+            want = open_folds(s, on_screen)
+            inside = {getattr(getattr(cur, a_, None), "id", None) for a_ in ("parent", "iteration")}
+            open_, auto = follow(open_, auto, wanted, want, inside)
+            wanted = want
         ls = turn_lines(turn, open_) if tab == "tower" else lines(s, a.all, open_, a.reviewed)
         rows = [x for _, x in ls if x is not None]
         keys_ = [x.key for x in rows]
@@ -4106,7 +4147,9 @@ GUIDE = """\
 
   Grønn linje  økta jeg har åpen på skjermen (i `claude agents` eller en egen terminal) gjelder denne raden (Ghostty).
                fleet-agenter kjennes på navnet, andre økter på id-en i mappa/branchen eller min PR fra branchen.
-               Er raden foldet inn, er kartet/iterasjonen grønn; er PR-en på den andre siden, er overskriften det.
+               Kartet/specen og iterasjonen den ligger i foldes ut så lenge økta er åpen, og inn igjen etterpå (ikke
+               mens markøren står der, og ikke det jeg har foldet ut selv). Folder jeg inn selv, blir det slik og
+               kartet/iterasjonen er grønn. Er PR-en på den andre siden, er overskriften det.
 
 {b}KOMMANDOER{r}
 

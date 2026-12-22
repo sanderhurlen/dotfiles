@@ -54,3 +54,26 @@ def test_other_sessions_go_by_their_checkout(fleet, tmp_path, folder, branch, ke
     mine = [NS(key="fleet-pr-70", source="feat/9006-kort", repo="bff"),
             NS(key="fleet-pr-71", source="feat/9006-kort", repo="core")]
     assert fleet.links([{"name": "min økt", "pid": 1, "cwd": str(d)}], mine) == {"min økt": keys}
+
+
+def test_folds_that_hide_an_open_sessions_row(fleet):
+    item = lambda id, current=True, children=(): NS(id=id, key=f"fleet-wi-{id}", current=current, project="P",
+                                                    children=list(children), it=NS(iteration="P\\S2"))
+    both = item(4)
+    s = fleet.Snapshot([item(1, children=[item(2), both]), item(3, False, [item(5)]), both, item(6, False)])
+    s.links = {"ticket": {"fleet-wi-2"}, "own row": {"fleet-wi-4"}, "later": {"fleet-wi-5"}, "map": {"fleet-wi-1"},
+               "later item": {"fleet-wi-6"}}
+    assert fleet.open_folds(s, ["ticket"]) == {1}
+    assert fleet.open_folds(s, ["own row", "map"]) == set()
+    assert fleet.open_folds(s, ["later"]) == {3, "iter:S2"}
+    assert fleet.open_folds(s, ["later item"]) == {"iter:S2"}
+
+
+def test_folds_follow_the_session_but_not_over_my_own(fleet):
+    f = fleet.follow
+    assert f(set(), set(), set(), {1}) == ({1}, {1})  # opened
+    assert f({1}, {1}, {1}, set()) == (set(), set())  # left: folded again
+    assert f({1}, {1}, {1}, set(), {1}) == ({1}, {1})  # the selected row is in it: waits
+    assert f({1}, set(), set(), {1}) == ({1}, set())  # I had it open: stays when the session goes
+    assert f({1}, set(), {1}, set()) == ({1}, set())
+    assert f(set(), {1}, {1}, {1}) == (set(), set())  # I folded it: not opened again
