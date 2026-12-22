@@ -43,6 +43,7 @@
 
 import argparse
 import concurrent.futures
+import contextlib
 import curses
 import datetime
 import fcntl
@@ -674,7 +675,7 @@ def stale(os_):
     """Orphans to remove by themselves: finished, untouched for GRACE, of a PR that left the list
     (completed, abandoned, approved) or a work item that's Done. Anything else waits for `fleet prune`."""
     named = [(o, NAME.fullmatch(canon(o.name))) for o in os_]
-    named = [(o, m.group(1), int(m.group(2))) for o, m in named if m and o.finished and o.idle >= GRACE]
+    named = [(o, m.group(1), int(m.group(2))) for o, m in named if m and o.finished and o.idle >= GRACE and canon(o.name) not in TIDYING]
     wf.fetch([i for _, kind, i in named if kind == "wi"])
     return [o for o, kind, i in named if kind == "pr" or (i in wf._cache and wf._cache[i].done)]
 
@@ -686,6 +687,47 @@ def role_of(name):
     """The role in a fleet agent's or worktree's name (fleet-pr-8077-review → review), or None."""
     m = NAME.fullmatch(canon(os.path.basename(name or "")))
     return m.group(3) if m else None
+
+
+TIDYING = set()  # what is being removed right now: agent names and worktree paths. Its rows say so
+CLOSING = os.path.join(OUT, "closing")  # <session id>: told to a session just before it's closed; the pr-utkast mod shows it
+FAREWELL = 2  # seconds an open session gets to show it
+
+
+@contextlib.contextmanager
+def tidying(going, tree=None):
+    """While sessions (as `claude agents` lists them) and maybe a worktree are removed: the rows and the sessions
+    themselves say so. Raises RuntimeError when someone is already at it."""
+    names = {canon(a["name"]) for a in going if a.get("name")} | ({tree} if tree else set())
+    if TIDYING & names:
+        raise RuntimeError(f"{', '.join(map(os.path.basename, sorted(TIDYING & names)))} ryddes allerede")
+    TIDYING.update(names)
+    told = []
+    try:
+        for a in going:
+            if a.get("pid") and a.get("sessionId"):
+                with contextlib.suppress(OSError):
+                    os.makedirs(CLOSING, exist_ok=True)
+                    path = os.path.join(CLOSING, a["sessionId"])
+                    with open(path + ".tmp", "w") as f:
+                        json.dump({"at": round(time.time() * 1000),
+                                   "text": "rydder …"}, f)
+                    os.replace(path + ".tmp", path)
+                    told.append(path)
+        if told:
+            time.sleep(FAREWELL)
+        yield
+    finally:
+        for path in told:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+        TIDYING.difference_update(names)
+
+
+def slow(fn):
+    """Marks a menu action that takes seconds: the TUI runs it beside itself, and the row says what goes on."""
+    fn.slow = True
+    return fn
 
 
 def rm_session(sid, discard=False):
@@ -702,9 +744,10 @@ def rm_session(sid, discard=False):
 def end(o):
     """Stop (if running) and delete an orphan's session. `claude rm` keeps a worktree
     with unpushed work and says so — except a reading agent's (READS), whose commits go too."""
-    if not o.finished:
-        subprocess.run(["claude", "stop", o.sid], capture_output=True)
-    r, out = rm_session(o.sid, role_of(o.name) in READS)
+    with tidying([o.a]):
+        if not o.finished:
+            subprocess.run(["claude", "stop", o.sid], capture_output=True)
+        r, out = rm_session(o.sid, role_of(o.name) in READS)
     if r.returncode:
         raise RuntimeError(f"{o.name}: {out.splitlines()[-1] if out else f'claude rm feilet ({r.returncode})'}")
     return f"✓ fjernet {o.name} ({o.sid})" + (f" · {out.splitlines()[-1][:80]}" if out else "")
@@ -731,23 +774,24 @@ def finish_fix(id, posted=False):
         if reasons:
             raise RuntimeError(f"{short(tree.path)}: {', '.join(reasons)}")
     done = []
-    for a in mine_:
-        if (a.get("state") or a.get("status")) in BUSY:
-            subprocess.run(["claude", "stop", a["id"]], capture_output=True)
-        r, out = rm_session(a["id"])
-        if r.returncode:
-            raise RuntimeError(f"{name}: {out.splitlines()[-1] if out else 'claude rm feilet'}")
-        done.append(f"sesjon {a['id']}")
-    if tree and os.path.isdir(tree.path):
-        if tree.locked:
-            wf.sh("git", "-C", tree.main, "worktree", "unlock", tree.path)
-        r = subprocess.run(["git", "-C", tree.main, "worktree", "remove", tree.path], capture_output=True, text=True)
-        if r.returncode:
-            raise RuntimeError(f"{short(tree.path)}: {r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'git feilet'}")
-        done.append("worktree")
-        if tree.branch and tree.branch not in ("main", "master") and subprocess.run(
-                ["git", "-C", tree.main, "branch", "-D", tree.branch], capture_output=True).returncode == 0:
-            done.append(f"lokal branch {tree.branch}")
+    with tidying(mine_, tree.path if tree else None):
+        for a in mine_:
+            if (a.get("state") or a.get("status")) in BUSY:
+                subprocess.run(["claude", "stop", a["id"]], capture_output=True)
+            r, out = rm_session(a["id"])
+            if r.returncode:
+                raise RuntimeError(f"{name}: {out.splitlines()[-1] if out else 'claude rm feilet'}")
+            done.append(f"sesjon {a['id']}")
+        if tree and os.path.isdir(tree.path):
+            if tree.locked:
+                wf.sh("git", "-C", tree.main, "worktree", "unlock", tree.path)
+            r = subprocess.run(["git", "-C", tree.main, "worktree", "remove", tree.path], capture_output=True, text=True)
+            if r.returncode:
+                raise RuntimeError(f"{short(tree.path)}: {r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'git feilet'}")
+            done.append("worktree")
+            if tree.branch and tree.branch not in ("main", "master") and subprocess.run(
+                    ["git", "-C", tree.main, "branch", "-D", tree.branch], capture_output=True).returncode == 0:
+                done.append(f"lokal branch {tree.branch}")
     if not done:
         raise RuntimeError(f"ingen fix-sesjon eller fix-worktree for !{id}")
     line = f"🧹 !{id} fix ferdig → fjernet {', '.join(done)}"
@@ -987,14 +1031,14 @@ def snapshot(everyone, clean=False):
         s.error = f"opprydding: {e}"
         return s
     for c in cands:
-        if clean and not c.reasons:
+        if clean and not c.reasons and c.tree.path not in TIDYING:
             s.cleaned.append(remove(c, raw))
         else:
             s.cleanup.append(c)
     # a settled review's worktrees go only when nothing's in the way; else they wait, unlisted
     for c in quiet_:
         c.label = f"!{c.id} avklart"
-    s.cleaned += [remove(c, raw) for c in quiet_ if not c.reasons]
+    s.cleaned += [remove(c, raw) for c in quiet_ if not c.reasons and c.tree.path not in TIDYING]
     if done_:
         s.cleaned += [end_line(o) for o in settled_agents(sessions(), done_)]
     return s
@@ -1024,7 +1068,7 @@ def settled_agents(raw, ids):
     """Finished sessions on the settled PRs ids, untouched for SETTLED (those outside a worktree)."""
     keys = {f"fleet-pr-{i}" for i in ids}
     return [o for a in raw if (a.get("name") or "").startswith("fleet-") and owner(a["name"]) in keys
-            for o in [Orphan(a)] if o.finished and o.idle >= SETTLED]
+            for o in [Orphan(a)] if o.finished and o.idle >= SETTLED and canon(o.name) not in TIDYING]
 
 
 ANSWERS = ("review", "rereview", "fix")  # PR roles that end in a draft I post
@@ -1060,6 +1104,8 @@ def tidy_posted(raw):
     when they're ⏸: the answer is in the PR now. One in the middle of a turn (it may be the one posting) goes at
     the next refresh; a fix with something unpushed stays, and says so. Returns result lines."""
     def spent(a):
+        if canon(a.get("name") or "") in TIDYING:
+            return False
         ids = draft_prs(a)
         return (a.get("status") or "idle") == "idle" and posted_after(ids, a.get("startedAt", 0) / 1000)
 
@@ -1372,28 +1418,29 @@ def remove(c, raw, force=False):
     """Remove the worktree, then its branch (when a completed PR merged it), and the Claude
     sessions that worked in it. force: also when dirty/locked/busy. Returns a result line."""
     t, done = c.tree, []
-    for a in raw:
-        if inside(a.get("cwd", ""), t.path):
-            if a.get("state") != "done":
-                subprocess.run(["claude", "stop", a["id"]], capture_output=True)
-            rm_session(a["id"], t.role in READS)
-            done.append(f"session {a.get('name') or a['id']}")
-    if os.path.isdir(t.path):
-        pid = re.search(r"pid (\d+)", t.locked or "")
-        if t.locked and (force or (pid and not alive(int(pid.group(1))))):  # Claude's lock outlives its session
-            wf.sh("git", "-C", t.main, "worktree", "unlock", t.path)
-        r = subprocess.run(["git", "-C", t.main, "worktree", "remove"]
-                           + (["--force"] if force or t.role in READS else []) + [t.path],
-                           capture_output=True, text=True)
-        if r.returncode:
-            line = f"✗ {short(t.path)}: {r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'git feilet'}"
-            log(line)
-            return line
-    done.insert(0, "worktree")
-    # the branch `claude -w` made for the agent is only the worktree's; a work branch goes when a completed PR merged it
-    if t.branch and (c.pr or t.branch.startswith("worktree-fleet-")) and t.branch not in ("main", "master"):
-        if subprocess.run(["git", "-C", t.main, "branch", "-D", t.branch], capture_output=True).returncode == 0:
-            done.append(f"branch {t.branch}")
+    with tidying([a for a in raw if inside(a.get("cwd", ""), t.path)], t.path):
+        for a in raw:
+            if inside(a.get("cwd", ""), t.path):
+                if a.get("state") != "done":
+                    subprocess.run(["claude", "stop", a["id"]], capture_output=True)
+                rm_session(a["id"], t.role in READS)
+                done.append(f"session {a.get('name') or a['id']}")
+        if os.path.isdir(t.path):
+            pid = re.search(r"pid (\d+)", t.locked or "")
+            if t.locked and (force or (pid and not alive(int(pid.group(1))))):  # Claude's lock outlives its session
+                wf.sh("git", "-C", t.main, "worktree", "unlock", t.path)
+            r = subprocess.run(["git", "-C", t.main, "worktree", "remove"]
+                               + (["--force"] if force or t.role in READS else []) + [t.path],
+                               capture_output=True, text=True)
+            if r.returncode:
+                line = f"✗ {short(t.path)}: {r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'git feilet'}"
+                log(line)
+                return line
+        done.insert(0, "worktree")
+        # the branch `claude -w` made for the agent is only the worktree's; a work branch goes when a completed PR merged it
+        if t.branch and (c.pr or t.branch.startswith("worktree-fleet-")) and t.branch not in ("main", "master"):
+            if subprocess.run(["git", "-C", t.main, "branch", "-D", t.branch], capture_output=True).returncode == 0:
+                done.append(f"branch {t.branch}")
     line = f"🧹 {c.label} → fjernet {', '.join(done)} ({short(t.path)})"
     log(line)
     return line
@@ -2548,7 +2595,7 @@ def menu(x, pilot=None, agents_=None):
     An action returns its result line; a builder (marked by confirm "sub") returns a menu."""
     if isinstance(x, Cleanup):  # always here for a reason: force can lose changes, so it asks and says why
         return (f"#{x.id} {os.path.basename(x.tree.path)}", [
-            ("f", "rydd likevel (force)", lambda: remove(x, sessions(), force=True),
+            ("f", "rydd likevel (force)", slow(lambda: remove(x, sessions(), force=True)),
              f"rydd {os.path.basename(x.tree.path)} likevel, det som ikke er lagret går tapt"
              f"{' (' + ', '.join(x.reasons) + ')' if x.reasons else ''}?"),
             ("v", "VS Code i worktreet", lambda: open_code(x.tree.main, x.tree.path), False),
@@ -2570,12 +2617,12 @@ def menu(x, pilot=None, agents_=None):
             ("o", "åpne i nettleser", lambda: subprocess.run(["open", x.url]) and "", False)])
     if isinstance(x, Orphan):
         return (f"{x.name} ({x.state})", [
-            ("x", "fjern sesjonen (stop + rm)", lambda: end(x), False),
+            ("x", "fjern sesjonen (stop + rm)", slow(lambda: end(x)), False),
             *([("s", "stopp", lambda: stop(x), False)] if not x.finished else [])])
     if isinstance(x, Mine):
         return (f"!{x.id} {x.title[:50]}", [
             ("f", "start fix-agent", lambda: launch(x), False),
-            *([("r", "rydd fix-agenten: drep sesjonen, fjern worktreet og den lokale branchen", lambda: finish_fix(x.id),
+            *([("r", "rydd fix-agenten: drep sesjonen, fjern worktreet og den lokale branchen", slow(lambda: finish_fix(x.id)),
                 False)] if (agents_ or {}).get(f"{x.key}-fix", "running") not in BUSY else []),
             ("u", "sett auto-complete", lambda: auto_complete(x), False),
             *([("b", "kjør bygget på nytt (utløpt)", lambda: rebuild(x), False)] if x.pr.expired else []),
@@ -3025,7 +3072,10 @@ def agent_chip(snap, x):
     """One chip per agent on the row, named by its role: «▶ review  ⏸ fix 4d» — the icon says the state
     (▶ spins while it works), so the chip is about as wide as « ✓ klar »."""
     out = []
-    for role, st in owned(snap.agents, x):
+    for role, st in owned({**snap.agents, **{n: "tidying" for n in TIDYING.copy() if n.startswith("fleet-")}}, x):
+        if st == "tidying":
+            out.append(("  🧹 rydder …", "cyan"))
+            continue
         icon, tone = AGENT.get(st, ("●", "dim"))
         sec = snap.quiet.get(x.go.name if role == "go" and getattr(x, "go", None) else f"{x.key}-{role}")
         txt = f"{icon} {role}" + (f" {span(sec)}" if st == "blocked" and sec is not None else "")
@@ -3192,6 +3242,8 @@ def mine_row(snap, m, wrepo, indent=""):
 
 
 def orphan_row(o):
+    if canon(o.name) in TIDYING:
+        return [("🧹 ", None), (f"{o.name:<16} ", hue(o.name)), ("rydder …", "cyan")]
     icon, tone = AGENT.get(o.state, ("●", "dim"))
     return [(f"{icon} ", tone), (f"{o.name:<16} ", hue(o.name)), (f"{o.state:<8} ", tone),
             (f"{ago(o.started):>4} siden  ", "dim"), (short(o.cwd), "dim")]
@@ -3278,9 +3330,10 @@ def lines(snap, everyone, open_=(), done=False):
                                         "cyan" if x.p["portal"] else hue(x.repos[0] if x.repos else ""))], x))
     def clean_row(c, lead=("🧹 ", None)):
         where_ = f"{os.path.basename(c.tree.main)}/…/{os.path.basename(c.tree.path)}"
-        why = ", ".join(c.reasons) or "trygt å fjerne"
+        busy = c.tree.path in TIDYING
+        why = "rydder …" if busy else ", ".join(c.reasons) or "trygt å fjerne"
         return [lead, (f"{'#' if c.items else '!'}{c.id:<5} ", "dim"), (c.title[:50], None),
-                (f"  ⎇ {where_}", "cyan"), (f"  — {why}", "yellow" if c.reasons else "dim")]
+                (f"  ⎇ {where_}", "cyan"), (f"  — {why}", "cyan" if busy else "yellow" if c.reasons else "dim")]
 
     # one section: orphan agents with the worktree they work in right under them, then worktrees with no agent
     paired = {o.sid: [c for c in snap.cleanup if o.cwd and inside(o.cwd, c.tree.path)] for o in snap.orphans}
@@ -3656,6 +3709,7 @@ def tui(scr, a, engine):
     if pilot.error:
         msg, err = pilot.error, True
     said, said_at = "", 0.0  # the msg on the line and since when: a receipt goes after RECEIPT s, a failure at a key
+    results = []  # how the slow actions went, for the line
     told = set()  # failures that came by themselves and have been shown
 
     def switch(to):
@@ -3715,6 +3769,17 @@ def tui(scr, a, engine):
     def act(fn):
         nonlocal msg, err, inn_at
         inn_at = 0.0  # an order to tower shows on the row at once
+        if getattr(fn, "slow", False):
+            def work_():
+                try:
+                    results.append(fn() or "")
+                except RuntimeError as e:
+                    results.append(f"✗ {e}")
+                except Exception as e:  # nobody else would see it
+                    results.append(f"✗ {type(e).__name__}: {e}")
+                wake.set()
+            threading.Thread(target=work_).start()  # not a daemon: q waits for it, so nothing is left half removed
+            return
         try:
             msg = fn() or ""
             err = msg.startswith("✗")
@@ -3795,6 +3860,9 @@ def tui(scr, a, engine):
         h, w = scr.getmaxyx()
         scr.erase()
         now = time.time()
+        if results and not msg:
+            msg = results.pop(0)
+            err = msg.startswith("✗")
         if msg != said:
             said, said_at = msg, now
         elif msg and not err and now - said_at >= RECEIPT:
@@ -4432,6 +4500,7 @@ GUIDE = """\
   deres fjernes selv med ulagrede endringer eller commits, og `claude rm` forkaster dem. Branchen `claude -w`
   laget (worktree-fleet-…) går sammen med worktreet. Et worktree Claude låste for en økt som er død, låses opp.
   Samme feil logges én gang i døgnet.
+  Mens det ryddes, står det «🧹 rydder …» på raden, og økta som lukkes, viser det over prompten (pr-utkast) i 2 s før den dør.
   {d}fleet branches{r} lister lokale brancher som er ferdige (worktree-fleet-… uten worktree; remote borte og alt
   på remote eller PR-en fullført) — {d}-d{r} sletter dem etter [y/N]. Brancher med commits bare her beholdes.
   Foreldreløse agenter som er ferdige (done/failed) fjernes også ({d}claude rm{r}) når PR-en er borte

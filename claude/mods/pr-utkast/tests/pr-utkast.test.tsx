@@ -184,3 +184,35 @@ test('while it posts, the row says so and has no buttons; a second post is refus
   await ui.press({ key: 'post-8503' })
   await ui.unmount()
 })
+
+test('while fleet closes the session the band says so, also without a draft', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const NOTE = '/h/.cache/fleet/closing/s1'
+  let note = ''
+  on('command.register', () => ({ value: { command: 'x' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/r/core' }))
+  on('session.id', () => ({ value: 's1' }))
+  on('env.get', () => ({ value: '/h' }))
+  on('fs.exists', (_, e) => ({ value: e.path === NOTE && note !== '' }))
+  on('fs.read', (_, e) => {
+    if (e.path !== NOTE) throw new Error('no manifest')
+    return { value: note }
+  })
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  await $.session.start({ cwd: '/r', surface: 'terminal', isInteractive: true })
+  const band = async () => {
+    await clock.advance(1_000)
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    const text = (await ui.find({ type: 'Text', text: /🧹/ }))?.text
+    await ui.unmount()
+    return text
+  }
+  expect(await band()).toBeUndefined()
+  note = JSON.stringify({ at: 1_000_000, text: 'rydder …' })
+  expect(await band()).toBe('🧹 rydder …')
+  note = '' // it couldn't be closed after all
+  expect(await band()).toBeUndefined()
+  note = JSON.stringify({ at: 1_000_000 - 120_000, text: 'gammel' })
+  expect(await band()).toBeUndefined()
+})

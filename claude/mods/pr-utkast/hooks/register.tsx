@@ -7,6 +7,7 @@
 // worktree that already has the branch); `/utkast <id>` binds one by hand, in that directory
 // only. Read again at every start and turn, so a value left from another session shows nothing here.
 // While something is under way for a PR (posting, saving, fetching threads) the row says so in place of its buttons.
+// When fleet closes the session it says so in ~/.cache/fleet/closing/<session id> a moment before; the band shows it.
 // Everything about a draft — where it lives, what it says, posting it — is `wr`'s; this
 // only shows what `wr draft --line` reports and runs `wr`.
 
@@ -24,7 +25,9 @@ const paneFor = atom({ plugin: 'pr-utkast', key: 'paneFor' } as const, null)
 const asked = atom({ plugin: 'pr-utkast', key: 'asked' } as const, null) // the threads of the PR in the pane
 const gone = atom({ plugin: 'pr-utkast', key: 'gone' } as const, []) // PRs posted from here a while ago: no row
 const doing = atom({ plugin: 'pr-utkast', key: 'doing' } as const, {}) // PR id → «poster …»
+const closing = atom({ plugin: 'pr-utkast', key: 'closing' } as const, '')
 
+const CLOSING_FOR = 60_000 // a note older than this is left from a fleet that was killed
 const GONE_AFTER = 10_000
 
 const PANE = 'pr-utkast'
@@ -60,6 +63,22 @@ async function during<T>($: EngineInterface, id: number, text: string, fn: () =>
     return await fn()
   } finally {
     await update($, doing, now => Object.fromEntries(Object.entries(now).filter(([key]) => key !== String(id))))
+  }
+}
+
+// fleet's note that it's closing this session, '' when there is none
+async function farewell($: EngineInterface, path: string) {
+  let text = ''
+  try {
+    if (await $.fs.exists(path)) {
+      const note = JSON.parse(await $.fs.read(path)) as { at: number; text: string }
+      text = (await $.clock.now()) - note.at < CLOSING_FOR ? note.text : ''
+    }
+  } catch {
+    // gone between the two: nothing is being closed
+  }
+  if (text !== (await read($, closing))) {
+    await update($, closing, () => text)
   }
 }
 
@@ -199,6 +218,8 @@ export const register: Register = on => {
     await $.command.register({ name: 'utkast', description: 'Vis review-utkastene; /utkast <id> velger PR' })
     await update($, doing, () => ({})) // a reload cut off what was under way
     await refresh($)
+    const note = `${await $.env.get('HOME')}/.cache/fleet/closing/${await $.session.id()}`
+    $.clock.every(500, () => farewell($, note))
 
     return next(e)
   })
@@ -237,6 +258,12 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const ending = await read($, closing)
+    if (ending) {
+      const { Text } = $.ui.resolve(e)
+
+      return <Text color="yellow">🧹 {ending}</Text>
+    }
     const list = await read($, drafts)
     if (e.props.hasSurvey || list.length === 0) {
       return next(e)

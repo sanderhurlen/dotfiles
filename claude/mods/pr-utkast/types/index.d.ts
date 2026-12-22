@@ -24,6 +24,7 @@ declare module 'claude-code' {
       drafts: Shaped<Draft[]>
       confirming: number | 'all' | null
       gone: number[]
+      closing: string // what fleet says it's doing to this session right now, '' when nothing
       doing: Record<string, string> // what is under way per PR id («poster …»); its buttons wait
       paneFor: number | null
       asked: { pr: number; threads: Asked[] } | null
