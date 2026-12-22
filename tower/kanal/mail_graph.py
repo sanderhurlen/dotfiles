@@ -18,7 +18,7 @@ from tower.kanal import Kladd, kladdtekst
 from tower.kanal.graph_fil import skriv_atomisk
 
 FELT = ("id,conversationId,subject,from,toRecipients,ccRecipients,replyTo,receivedDateTime,sentDateTime,"
-        "body,bodyPreview,isRead,importance,hasAttachments,parentFolderId,isDraft")
+        "body,bodyPreview,isRead,importance,hasAttachments,parentFolderId,isDraft,webLink")
 UTELATT = ("drafts", "deleteditems", "junkemail", "outbox")
 
 

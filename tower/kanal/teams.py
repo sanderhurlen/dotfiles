@@ -134,6 +134,14 @@ class TeamsKanal:
         """Chatten i Teams."""
         return (self._chatter.get(tråd_id) or {}).get("webUrl")
 
+    lenke_til = lenke
+
+    def adresse(self, tråd_id: str) -> str | None:
+        """Den andres adresse i en 1:1-chat: med den kan Teams åpnes med teksten ferdig i skrivefeltet."""
+        chat = self._chatter.get(tråd_id) or {}
+        andre = [p.adresse for p in _medlemmer(chat).values() if not _er_meg(p, self.meg)]
+        return andre[0] if chat.get("chatType") == "oneOnOne" and len(andre) == 1 and "@" in andre[0] else None
+
     async def svar(self, tråd_id: str, tekst: str) -> None:
         await asyncio.to_thread(self._svar, tråd_id, tekst)
 

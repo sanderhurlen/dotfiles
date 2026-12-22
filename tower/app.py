@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -21,7 +22,7 @@ from textual.screen import ModalScreen
 from textual.message import Message
 from textual.widgets import DataTable, Footer, Static, TextArea
 
-from tower import jobber
+from tower import innboks, jobber
 from tower.agent import AgentFeil, Agenter, ClaudeRunner, Jobb, Runner
 from tower.config import Config
 from tower.db import AVVIST, BESVART, FEILET as K_FEILET, GAMMEL, UTSATT, VENTER, Db, Rad
@@ -69,6 +70,16 @@ def macos_varsel(tittel: str, undertittel: str, tekst: str) -> None:
 def motpart(t: Tråd) -> str:
     m = next((m for m in reversed(t.meldinger) if not m.fra_meg), t.siste)
     return m.fra.navn
+
+
+def venter_siden(t: Tråd) -> datetime | None:
+    """Første Melding fra andre etter min siste, None når jeg har svart."""
+    tid = None
+    for m in reversed(t.meldinger):
+        if m.fra_meg:
+            break
+        tid = m.tid
+    return tid
 
 
 def emne_kort(t: Tråd) -> str:
@@ -435,6 +446,7 @@ class Tower(App):
         self.rader: dict[str, Rad] = {}
         self.hentfeil: dict[str, str] = {}
         self._poller = False
+        self._bestiller = False
         self.runner = runner
         self.agenter = Agenter(MAKS_AGENTER, endret=self.agenter_endret)
         self._triage_for: dict[str, str] = {}  # Tråd-id → Melding-id for køet/kjørende triage
@@ -475,6 +487,9 @@ class Tower(App):
         if self.auto_poll:
             self.utløs_poll()
             self.set_interval(self.config.poll_sekunder, self.utløs_poll)
+            self.set_interval(0.5, self.utløs_bestillinger)
+            self.pulser()
+            self.set_interval(5, self.pulser)
 
     def utløs_poll(self) -> None:
         if not self._poller:
@@ -500,7 +515,8 @@ class Tower(App):
                     if (forrige := self.tråder.get(t.id)) and forrige.siste.id != t.siste.id:
                         self.merket.discard(t.id)  # ny Melding: merket gjaldt det jeg hadde sett
                     self.tråder[t.id] = t
-                    self.rader[t.id] = self.db.registrer(t, nå, self.config.dager_for(t.kanal))
+                    self.rader[t.id] = self.db.registrer(t, nå, self.config.dager_for(t.kanal),
+                                                         t.kanal in self.config.auto_utkast)
                     self.foreslå(t)
                     self.planlegg(t)
                     endret = True
@@ -512,12 +528,87 @@ class Tower(App):
                     self.planlegg(self.tråder[id])
                 endret = True
             if endret:
+                self.lagre_aktive()
                 self.tegn_tabell()
             self.planlegg_kurator()
             self.oppdater_status()
             self.utløs_kladder()  # også når ingenting er endret: en feilet synk prøves igjen
         finally:
             self._poller = False
+
+    # Fleet: den leser `aktiv` og legger inn bestillinger (se `innboks`), tower utfører dem
+
+    def pulser(self) -> None:
+        try:
+            self.db.puls(self.nå(), self.hentfeil)
+        except sqlite3.OperationalError:  # opptatt: neste puls er 5 s unna
+            pass
+
+    def lagre_aktive(self) -> None:
+        kanaler = {k.navn: k for k in self.kanaler if k.navn in self._hentet}
+        rader = []
+        for t in self.tråder.values():
+            if (kanal := kanaler.get(t.kanal)) is None:
+                continue
+            lenke = kanal.lenke_til(t.id) if hasattr(kanal, "lenke_til") else None
+            adresse = kanal.adresse(t.id) if hasattr(kanal, "adresse") else None
+            rader.append((t.id, t.kanal, motpart(t), emne_kort(t), t.siste.tid.isoformat(),
+                          v.isoformat() if (v := venter_siden(t)) else None, lenke, adresse))
+        self.db.lagre_aktive(set(kanaler), rader)
+
+    def utløs_bestillinger(self) -> None:
+        if not self._bestiller and self._hentet:
+            self.run_worker(self.utfør_bestillinger(), group="bestillinger", exit_on_error=False)
+
+    async def utfør_bestillinger(self) -> None:
+        self._bestiller = True
+        try:
+            for id, tråd_id, melding_id, handling, arg in self.db.bestillinger():
+                try:
+                    feil = await self.utfør(tråd_id, melding_id, handling, arg)
+                except Exception as e:
+                    feil = str(e) or type(e).__name__
+                self.db.bestilling_ferdig(id, feil)
+        finally:
+            self._bestiller = False
+
+    async def utfør(self, tråd_id: str, melding_id: str, handling: str, arg: str) -> str | None:
+        """Én bestilling, som om jeg hadde gjort det her. Gir hvorfor ikke, eller None."""
+        t, rad = self.tråder.get(tråd_id), self.rader.get(tråd_id)
+        if t is None or rad is None:
+            return "tråden er ikke i innboksen lenger"
+        if rad.siste_melding_id != melding_id:
+            return "det har kommet en ny melding"
+        if handling == "arkiver":
+            await self.arkiver([tråd_id])
+            return None if tråd_id not in self.tråder else "arkivering feilet"
+        if rad.status in FERDIG:
+            return "tråden er alt håndtert"
+        if handling == "utkast":
+            if rad.utkast and rad.utkast.status == GENERERER and rad.utkast.melding_id == melding_id:
+                return "agenten skriver allerede"
+            auto = rad.triage and rad.triage.kategori == "svar"
+            self.regenerer(tråd_id, arg or ("" if auto else INNSPILL))
+        elif handling == "triager":
+            if not (ny := self.db.ny_triage(tråd_id)):
+                return "triagen har ikke feilet"
+            self.rader[tråd_id] = ny
+            self.planlegg(t)
+        elif handling in ("avvis", "utsett"):
+            til = datetime.fromisoformat(arg) if handling == "utsett" else None
+            self._hold.discard(tråd_id)
+            self.rader[tråd_id] = self.db.utsett(tråd_id, til, self.nå()) if til else self.db.avvis(tråd_id, self.nå())
+            self.planlegg(t)
+        else:
+            return f"ukjent handling: {handling}"
+        self.tegn_tabell()
+        return None
+
+    def skal_skrives(self, rad: Rad) -> bool:
+        """Et Utkast skal lages nå: av seg selv i `auto_utkast`-kanalene, ellers bare når jeg har bedt om det."""
+        u = rad.utkast
+        return rad.trenger_utkast and (rad.kanal in self.config.auto_utkast or (
+            u is not None and u.status == GENERERER and u.melding_id == rad.siste_melding_id))
 
     def glem(self, id: str) -> bool:
         """Tråden er borte fra innboksen: ut av tabellen, ventende agenter avbrytes."""
@@ -641,7 +732,7 @@ class Tower(App):
             self.agenter.legg_i_kø(Jobb(nøkkel, f"triage {motpart(t).split()[0]}", lambda: self.kjør_triage(t)))
 
         nøkkel = ("utkast", t.id)
-        if not rad.trenger_utkast or t.id in self._hold:
+        if not self.skal_skrives(rad) or t.id in self._hold:
             if self.agenter.venter(nøkkel):
                 self.agenter.avbryt(nøkkel)
             return
@@ -840,7 +931,8 @@ class Tower(App):
         innhold = None
         if t:
             rad = self.rader[t.id]
-            innhold = utkast_markup(rad, self.jobb_status(t.id, "utkast"), SPINNER[self._tikk % len(SPINNER)])
+            if rad.utkast or self.skal_skrives(rad):
+                innhold = utkast_markup(rad, self.jobb_status(t.id, "utkast"), SPINNER[self._tikk % len(SPINNER)])
         w.display = innhold is not None
         if innhold is None:
             return
@@ -1098,6 +1190,7 @@ class Tower(App):
             self.glem(id)
             arkivert += 1
         if arkivert:
+            self.lagre_aktive()
             self.tegn_tabell()  # markøren blir på valgt rad, eller samme plass når den ble arkivert
             if valgt not in self.tråder:
                 self.gå_til(indeks)
@@ -1140,7 +1233,7 @@ class Tower(App):
         if rad.status in FERDIG:
             grunn = "Tråden er ikke aktiv"
         elif u is None:
-            grunn = "Ingen utkast å regenerere" if not rad.trenger_utkast else "Utkastet er ikke klart ennå"
+            grunn = "Ingen utkast å regenerere" if not self.skal_skrives(rad) else "Utkastet er ikke klart ennå"
         elif u.status == GENERERER:
             grunn = "Agenten skriver allerede"
         elif u.status in (SENDT, FORKASTET):
@@ -1169,7 +1262,7 @@ class Tower(App):
     def kan_gi_innspill(self, rad: Rad) -> bool:
         """Aktiv Tråd uten åpent utkast for siste Melding, og ingen på vei av seg selv."""
         u = rad.utkast
-        return (rad.status not in FERDIG and not rad.trenger_utkast
+        return (rad.status not in FERDIG and not self.skal_skrives(rad)
                 and (u is None or u.melding_id != rad.siste_melding_id or u.status in (SENDT, FORKASTET, FEILET)))
 
     def action_innspill(self) -> None:

@@ -19,6 +19,7 @@ STANDARD = {
     "poll_sekunder": 2,
     "modell": "sonnet",
     "kilder": ["~/visense"],
+    "auto_utkast": ["mail"],
 }
 
 
@@ -37,6 +38,10 @@ class Config:
     graph: tuple[str, ...] = ()  # ekte Graph (`tower login`): mail blir kladd i Outlook, Teams kopieres; aldri sendt
     synk_sekunder: float = 60
     kilder: tuple[Path, ...] = ()  # Utkast-agenten kan lese her (og i Kunnskapsbasen) ved regenerering med instruks
+
+    # Kanaler der triagens «svar» gir et Utkast av seg selv, og Kuratoren lærer av svarene mine. Teams er ute som
+    # standard: svarene der er få ord, så et Utkast lages bare når jeg ber om det.
+    auto_utkast: tuple[str, ...] = ("mail", "teams")
 
     def dager_for(self, kanal: str) -> int:
         return self.dager if isinstance(self.dager, int) else self.dager.get(kanal, 7)
@@ -81,6 +86,7 @@ def last(rot: Path | None = None) -> Config:
         graph=tuple(data["graph"]),
         synk_sekunder=float(data["synk_sekunder"]),
         kilder=tuple(Path(k).expanduser() for k in data["kilder"]),
+        auto_utkast=tuple(data["auto_utkast"]),
     )
 
 

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from tower import innboks
 from tower.kanal import Kladd, Tråd
 from tower.kurator import KuratorJobb
 from tower.triage import Triage
@@ -172,7 +173,7 @@ def ny_status(forrige: Rad | None, tråd: Tråd, nå: datetime, dager: int) -> s
 class Db:
     def __init__(self, sti: Path | str) -> None:
         self.con = sqlite3.connect(sti)
-        self.con.executescript(SKJEMA)
+        self.con.executescript(SKJEMA + innboks.SKJEMA)
         with self.con:
             for tabell, nye in (("trad", NYE_KOLONNER), ("utkast", NYE_U_KOLONNER)):
                 finnes = {r[1] for r in self.con.execute(f"PRAGMA table_info({tabell})")}
@@ -190,18 +191,18 @@ class Db:
             versjoner.setdefault(u.tråd_id, []).append(u)
         return {r[0]: _rad(r, versjoner.get(r[0], [])) for r in self.con.execute(f"SELECT {KOLONNER} FROM trad")}
 
-    def registrer(self, tråd: Tråd, nå: datetime, dager: int) -> Rad:
+    def registrer(self, tråd: Tråd, nå: datetime, dager: int, kurator: bool = True) -> Rad:
         """Oppdaterer status for en hentet Tråd og returnerer raden.
 
         Besvart utenfra (ikke første gang Tråden sees) køer en Kurator-jobb uten diff; sendte jeg fra tower,
-        finnes jobben allerede.
+        finnes jobben allerede. `kurator` False: Kuratoren lærer ikke av kanalen.
         """
         forrige = self.rad(tråd.id)
         status = ny_status(forrige, tråd, nå, dager)
         if status is None:
             return forrige
         with self.con:
-            if status == BESVART and forrige and forrige.status != BESVART:
+            if kurator and status == BESVART and forrige and forrige.status != BESVART:
                 self._ny_kurator(tråd.id, forrige.siste_melding_id, tråd.siste.tekst, None, nå)
             self.con.execute(
                 "INSERT INTO trad (id, kanal, status, siste_melding_id, endret) VALUES (?, ?, ?, ?, ?) "
@@ -411,6 +412,29 @@ class Db:
         r = self.con.execute("SELECT SUM(usd) FROM kjoring WHERE dato = ?",
                              (nå.astimezone().date().isoformat(),)).fetchone()
         return r[0] or 0.0
+
+    # Fleet (se `innboks`)
+
+    def lagre_aktive(self, kanaler: set[str], rader: list[tuple]) -> None:
+        """Trådene i innboksen nå, for `kanaler` (de som er hentet). `rader`: kolonnene i `aktiv`."""
+        with self.con:
+            self.con.executemany("DELETE FROM aktiv WHERE kanal = ?", [(k,) for k in kanaler])
+            self.con.executemany("INSERT INTO aktiv VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rader)
+
+    def puls(self, nå: datetime, feil: dict[str, str]) -> None:
+        with self.con:
+            self.con.execute("INSERT OR REPLACE INTO puls VALUES (1, ?, ?)",
+                             (nå.isoformat(), json.dumps(feil, ensure_ascii=False)))
+
+    def bestillinger(self) -> list[tuple[int, str, str, str, str]]:
+        """(id, tråd, melding, handling, arg) som venter, eldste først."""
+        return self.con.execute("SELECT id, trad, melding_id, handling, arg FROM bestilling WHERE status = ? "
+                                "ORDER BY id", (innboks.VENTER,)).fetchall()
+
+    def bestilling_ferdig(self, id: int, feil: str | None = None) -> None:
+        with self.con:
+            self.con.execute("UPDATE bestilling SET status = ?, feil = ? WHERE id = ?",
+                             (innboks.FEILET if feil else innboks.UTFØRT, feil, id))
 
     # Kurator-kø
 

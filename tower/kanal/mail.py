@@ -101,6 +101,10 @@ class MailKanal:
             getattr(self, "_siste", {}).pop(id, None)
         return ids
 
+    def lenke_til(self, tråd_id: str) -> str | None:
+        """Siste Melding i Outlook."""
+        return (self._siste.get(tråd_id) or {}).get("webLink")
+
     def kladder(self) -> dict[str, Kladd] | None:
         kladder, self._kladder = self._kladder, None
         return kladder
