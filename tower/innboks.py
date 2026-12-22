@@ -1,6 +1,5 @@
-"""Tower sett utenfra: det fleet leser fra tower.db, og bestillingene fleet legger inn. Uten Textual.
-
-Tower eier trådene og er den eneste som handler på dem. Fleet leser `aktiv` (trådene som ligger i innboksen nå)
+"""Tower sett utenfra: det fleet leser fra tower.db, og bestillingene fleet legger inn.
+Motoren (tower/motor.py) eier trådene og er den eneste som handler på dem. Fleet leser `aktiv` (trådene som ligger i innboksen nå)
 sammen med triage og Utkast, og legger en rad i `bestilling`; tower utfører den og skriver hvordan det gikk.
 `puls` sier at tower lever, og hva som eventuelt er galt med hentingen.
 """
@@ -91,7 +90,7 @@ def les(db: Path, nå: datetime | None = None) -> Innboks:
     with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=0.2)) as con:
         con.row_factory = sqlite3.Row
         if not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'puls'").fetchone():
-            return Innboks(feil=("start tower på nytt",), finnes=True)
+            return Innboks(feil=("tower kjører ikke",), finnes=True)
         con.execute("BEGIN")  # alt fra samme øyeblikk
         puls = con.execute("SELECT tid, feil FROM puls").fetchone()
         utkast, bestilt = {}, {}

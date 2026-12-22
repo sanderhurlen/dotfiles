@@ -3,7 +3,6 @@ from __future__ import annotations
 import sqlite3
 from datetime import timedelta
 
-import pytest
 
 from tower.db import AVVIST, BESVART, GAMMEL, NY, TRIAGERT, UTSATT, Db, Rad, ny_status
 from tower.kanal import Kladd, Melding, Person, Tråd
@@ -90,14 +89,6 @@ def test_triage_feil(tmp_path):
     assert not db.registrer(tråd(False, False), NÅ, 7).triage_feilet
 
 
-def test_kost_i_dag(tmp_path):
-    db = Db(tmp_path / "tower.db")
-    db.logg_kjøring("triage", "mail:x", 0.01, NÅ)
-    db.logg_kjøring("triage", "mail:x", 0.02, NÅ, feil="timeout")
-    db.logg_kjøring("triage", "mail:x", 0.5, NÅ - timedelta(days=1))
-    assert db.kost(NÅ) == pytest.approx(0.03)
-
-
 def test_migrerer_tracer_db(tmp_path):
     sti = tmp_path / "tower.db"
     con = sqlite3.connect(sti)
@@ -132,7 +123,7 @@ def klart(db: Db, *fra_meg: bool, tekst="Hei [[dato]]"):
 
 def test_redigert_beholder_agentens_tekst(tmp_path):
     db = Db(tmp_path / "tower.db")
-    u = db.lagre_redigert(klart(db, False), "Hei 12. okt", NÅ)
+    u = db.kladd_endret(klart(db, False), "Hei 12. okt", NÅ)
     assert (u.tekst, u.redigert, u.gjeldende, u.plassholdere) == ("Hei [[dato]]", "Hei 12. okt", "Hei 12. okt", [])
     assert u.status == "klart"
 
@@ -142,15 +133,8 @@ def test_sendt_forkaster_andre_åpne_versjoner(tmp_path):
     v1 = klart(db, False)
     db.registrer(tråd(False, False), NÅ, 7)  # v1 utdatert
     db.nytt_utkast("mail:x", "m1", NÅ)
-    assert db.marker_sendt(v1, NÅ).status == "sendt"
+    assert db.kladd_sendt(v1, NÅ).status == "sendt"
     assert [v.status for v in db.versjoner("mail:x")] == ["sendt", "forkastet"]
-
-
-def test_sendefeil_lar_utkastet_stå_klart(tmp_path):
-    db = Db(tmp_path / "tower.db")
-    u = db.lagre_sendefeil(klart(db, False), "nett nede", NÅ)
-    assert (u.status, u.feil) == ("klart", "nett nede")
-    assert db.marker_sendt(u, NÅ).feil is None
 
 
 def test_avvis_forkaster_til_ny_melding(tmp_path):

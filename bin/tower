@@ -1,14 +1,17 @@
-#!/usr/bin/env -S uv run -q --script
-# /// script
-# requires-python = ">=3.12"
-# dependencies = ["textual>=8,<9"]
-# ///
-# tower: terminal-cockpit som forbereder svar på mail og Teams. Kode i tower/, data i ~/.local/share/tower/.
+#!/usr/bin/env python3
+#
+# tower — mail and Teams for fleet's tower tab: fetches, triages, writes drafts and learns from my answers.
+# No screen of its own: fleet starts `tower motor` in the background and shows what it finds. Never sends.
+# Code in tower/, data in ~/.local/share/tower/.
+#
+#   tower login [--ved-behov]   log in to Microsoft Graph (--ved-behov: only when the session no longer works)
+#   tower motor                 what fleet runs; stops when fleet does
+
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tower.app import main
+from tower.motor import main
 
 main()

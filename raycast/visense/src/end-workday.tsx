@@ -1,5 +1,5 @@
 // End of the day: the end time (now) and one line on where I stopped (a draft keeps it), then
-// `workday end` stops fleet and tower, prunes, and writes today's note: hours, saldo and my
+// `workday end` stops fleet, prunes, and writes today's note: hours, saldo and my
 // line. The note shows here; Start Workday shows it tomorrow.
 
 import { Action, ActionPanel, Detail, Form, Icon, Toast, showToast, useNavigation } from "@raycast/api";
@@ -54,7 +54,7 @@ export default function Command() {
         </ActionPanel>
       }
     >
-      <Form.Description text="Stopper fleet og tower, rydder ferdige agenter og worktrees, lukker Outlook og Teams." />
+      <Form.Description text="Stopper fleet, rydder ferdige agenter og worktrees, lukker Outlook og Teams." />
       <Form.TextArea id="neste" title="Hvor jeg slapp" placeholder="Halvferdig, neste steg, hva jeg venter på" autoFocus />
       <Form.TextField id="tid" title="Sluttid" value={tid} onChange={setTid} info="HH:MM" />
     </Form>

@@ -41,7 +41,7 @@ DEFAULTS = {"skip": [], "baseline": {}}
 ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", GIT_SSH_COMMAND="ssh -oBatchMode=yes")
 ADO_RESOURCE = "499b84ac-1321-427f-aa17-267ca6975798"  # Azure DevOps, for `az account get-access-token`
 
-TTY = sys.stdout.isatty() or bool(os.environ.get("CLICOLOR_FORCE"))  # forced: fleet and tower pipe to less
+TTY = sys.stdout.isatty() or bool(os.environ.get("CLICOLOR_FORCE"))  # forced: fleet pipes to less
 
 
 def c(code, s):
@@ -693,7 +693,7 @@ def details(j):
 
 
 def line(j):
-    """One job as text, for chores status, fleet and tower."""
+    """One job as text, for chores status and fleet."""
     bits = [f"sist {rel(j['last'])}", f"neste {rel(j['next'])}", WORD[j["status"]], j["text"]]
     return " · ".join(b for b in bits if b)
 
@@ -717,7 +717,7 @@ def cmd_status(a):
 
 
 def pager(name, log=None):
-    """argv that shows `chores status <name>` (or the log, from the end) in less, for fleet and tower."""
+    """argv that shows `chores status <name>` (or the log, from the end) in less, for fleet."""
     if log:
         return ["less", "-R", "+G", log]
     me = os.path.realpath(__file__)
@@ -759,7 +759,7 @@ GUIDE = """\
   Poenget er at versjonen er pinnet og konsistent, ikke at mise brukes: global.json holder for .NET.
   Baseline og skip-liste: {config} → [chores].
 
-{b}chores status{r}  (også i fleet og tower: tast J)
+{b}chores status{r}  (også i fleet: tast J)
   Alle launchd-jobbene mine (com.sanderhurlen.*): når de går, sist og neste kjøring, og hvordan det gikk.
     ✓  kjørt når den skulle      ⚠  forfalt: siste kjøring er eldre enn sist den skulle gått
     ▶  kjører nå                 ✗  feilet (exit-kode fra launchd)      ·  aldri kjørt
@@ -798,7 +798,7 @@ def main():
 
     s = sub.add_parser("status", help="my launchd jobs: last run, next run, how it went")
     s.add_argument("job", nargs="?", help="one job in detail: what it does, what failed, what to do (sync, mise, …)")
-    s.add_argument("--json", action="store_true", help="as JSON, for fleet and tower")
+    s.add_argument("--json", action="store_true", help="as JSON, for fleet")
     s.set_defaults(fn=cmd_status)
 
     s = sub.add_parser("help", help="forklaring (norsk)")

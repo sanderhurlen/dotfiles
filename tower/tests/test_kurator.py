@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import json
-import os
-
 import pytest
 
 from tower.agent import AgentFeil
@@ -10,10 +7,8 @@ from tower.db import Db
 from tower.kanal import Melding, Person, Tråd
 from tower.kurator import (KuratorJobb, commit_manuelt, git, gyldig_sti, kurater, prompt, siste_commit,
                            skriv_og_commit)
-from tower.tests.conftest import MEG, NÅ, FalskRunner
-from tower.tests.test_app import NORDLYS, tekst
-from tower.tests.test_db import T, tråd
-from tower.tests.test_handlinger import App, bare_nordlys, ferdig_sendt, klar
+from tower.tests.conftest import MEG, NORDLYS, NÅ, FalskRunner, bare_nordlys, gjør, mitt_svar, poll
+from tower.tests.test_db import tråd
 from tower.utkast import Research, Utkast
 
 KARI = "---\nadresser: [kari.nordby@nordlys-energi.no]\nnavn: [Kari Nordby, Kari]\n---\n- Prosjektleder (2026-09-01)\n"
@@ -125,22 +120,6 @@ def test_skriver_ikke_gjennom_symlenke_ut_av_basen(tmp_path):
 # --- kø i db
 
 
-def test_kø_dedupe_mellom_sending_og_besvart_utenfra(tmp_path):
-    db = Db(tmp_path / "tower.db")
-    db.registrer(tråd(False), NÅ, 7)
-    db.lagre_triage("mail:x", "m0", T, NÅ)
-    u = db.lagre_utkast(db.nytt_utkast("mail:x", "m0", NÅ), "v1", (), NÅ)
-    db.lagre_redigert(u, "v1 min", NÅ)
-    u = db.marker_sendt(u, NÅ)
-    db.kurator_etter_sending(u, "m0", NÅ)
-    db.registrer(tråd(False, True), NÅ, 7)  # mitt svar kommer inn via poll: samme jobb
-    (j,) = db.kurator_jobber("venter")
-    assert (j.tråd_id, j.svar_på, j.sendt, j.sendt_versjon, j.fra_versjon, j.til_versjon) == (
-        "mail:x", "m0", "v1 min", 1, 0, 1)
-    db.kurator_ferdig(j, NÅ)
-    assert db.kurator_jobber("venter") == []
-
-
 def test_besvart_utenfra_køer_jobb_uten_diff_men_ikke_første_gang(tmp_path):
     db = Db(tmp_path / "tower.db")
     db.registrer(tråd(False, True), NÅ, 7)  # første syn, alt besvart: ingenting å lære nå
@@ -162,7 +141,7 @@ def test_avvis_køer_ingen_kurator(tmp_path):
     assert db.kurator_jobber("venter", "feilet") == []
 
 
-# --- i appen
+# --- i motoren
 
 
 def lærer_kari(prompt):
@@ -170,107 +149,53 @@ def lærer_kari(prompt):
                           {"fil": "../../hack.md", "innhold": "x"}]}
 
 
-async def test_send_kjører_kurator_som_committer_og_vises_i_statuslinja(config):
+async def test_svar_kjører_kurator_som_committer(start, config):
     kb = config.kunnskapsbase
     (kb / "personer").mkdir(parents=True)
     (kb / "stil.md").write_text("- Min egen regel\n")  # ucommittet: blir `manuelt: endringer` først
     r = FalskRunner(bare_nordlys, kurator=lærer_kari)
-    a = App(config, r)
-    async with a.run_test(size=(200, 40)) as pilot:
-        await klar(a, pilot)
-        a.db.lagre_redigert(a.rader[NORDLYS].utkast, "Hei Kari\n\nMin tekst.\n\n--\nSander\nVisense", NÅ)
-        a.rader[NORDLYS] = a.db.rad(NORDLYS)
-        await pilot.press("s", "y")
-        await ferdig_sendt(a, pilot)
-        await a.kurator.ferdig()
-        await pilot.pause()
-
-        (p,) = r.kurator_kall
-        assert "<min_redigering>\nHei Kari\n\nMin tekst." in p and '<sendt kilde="versjon 1">' in p
-        assert (kb / "personer" / "kari-nordby.md").read_text() == KARI
-        assert not (config.rot / "hack.md").exists()
-        kurator, manuelt = logg(kb)
-        assert kurator.startswith("tower kurator|kurator: Status på ERP") and f"Tråd: {NORDLYS}" in kurator
-        assert manuelt.startswith("Sander Hurlen|manuelt: endringer")
-        assert ("Kuratoren: 1 endring med ugyldig sti forkastet", "warning") in a.varsler
-        assert "kb: Status på ERP" in tekst(a, "#status")
-        assert a.db.kurator_jobber("venter", "feilet") == []
-        assert a.db.con.execute("SELECT jobb FROM kjoring ORDER BY rowid DESC LIMIT 1").fetchone() == ("kurator",)
+    m = start(r)
+    await poll(m)
+    mitt_svar(config, NORDLYS)
+    await poll(m)
+    await m.kurator.ferdig()
+    (p,) = r.kurator_kall
+    assert "ingen utkast-diff" in p and "Svarte fra Outlook" in p and "<agentens_tekst>" not in p
+    assert (kb / "personer" / "kari-nordby.md").read_text() == KARI
+    assert not (config.rot / "hack.md").exists()
+    kurator, manuelt = logg(kb)
+    assert kurator.startswith("tower kurator|kurator: Status på ERP") and f"Tråd: {NORDLYS}" in kurator
+    assert manuelt.startswith("Sander Hurlen|manuelt: endringer")
+    assert m.db.kurator_jobber("venter", "feilet") == []
 
 
-async def test_besvart_utenfra_kjører_kurator_uten_diff(config):
+async def test_avvis_kjører_ikke_kurator(start):
     r = FalskRunner(bare_nordlys)
-    a = App(config, r)
-    async with a.run_test(size=(160, 40)) as pilot:
-        await klar(a, pilot)
-        sti = config.rot / "mail" / "AAQkADMock-nordlys-erp.json"
-        data = json.loads(sti.read_text())
-        m = {**data["value"][-1], "id": "mitt-svar", "receivedDateTime": "2026-10-07T10:59:00Z",
-             "from": {"emailAddress": {"name": "Sander Hurlen", "address": "sander@visense.no"}},
-             "body": {"contentType": "text", "content": "Svarte fra Outlook"}}
-        data["value"].append(m)
-        sti.write_text(json.dumps(data))
-        os.utime(sti, ns=(0, sti.stat().st_mtime_ns + 1_000_000))
-        await a.poll()
-        await a.kurator.ferdig()
-        assert a.rader[NORDLYS].status == "besvart"
-        (p,) = r.kurator_kall
-        assert "ingen utkast-diff" in p and "Svarte fra Outlook" in p and "<agentens_tekst>" not in p
+    m = start(r)
+    await poll(m)
+    await gjør(m, NORDLYS, "avvis")
+    await poll(m)
+    await m.kurator.ferdig()
+    assert r.kurator_kall == []
 
 
-async def test_avvis_kjører_ikke_kurator(config):
-    r = FalskRunner(bare_nordlys)
-    a = App(config, r)
-    async with a.run_test(size=(160, 40)) as pilot:
-        await klar(a, pilot)
-        await pilot.press("a")
-        await a.poll()
-        await a.kurator.ferdig()
-        assert r.kurator_kall == []
-
-
-async def test_kurator_feil_i_statuslinja_og_nytt_forsøk_ved_omstart(config):
+async def test_kurator_feil_får_nytt_forsøk_ved_omstart(start, config):
     def feiler(p):
         raise AgentFeil("timeout etter 60 s", 0.01)
 
     r = FalskRunner(bare_nordlys, kurator=feiler)
-    a = App(config, r)
-    async with a.run_test(size=(200, 40)) as pilot:
-        await klar(a, pilot)
-        await pilot.press("s", "y")
-        await ferdig_sendt(a, pilot)
-        await a.kurator.ferdig()
-        await pilot.pause()
+    m = start(r)
+    await poll(m)
+    mitt_svar(config, NORDLYS)
+    for _ in range(2):  # feilet blir liggende til neste oppstart
+        await poll(m)
+        await m.kurator.ferdig()
         assert len(r.kurator_kall) == 2  # ett nytt forsøk
-        assert "✗ kurator: timeout etter 60 s" in tekst(a, "#status")
-        assert a.rader[NORDLYS].utkast.status == "sendt"  # sending påvirkes aldri
-        await a.poll()
-        await a.kurator.ferdig()
-        assert len(r.kurator_kall) == 2  # feilet blir liggende til neste oppstart
+    assert [j.feil for j in m.db.kurator_jobber("feilet")] == ["timeout etter 60 s"]
+    await m.stopp()
 
-    r2 = FalskRunner(bare_nordlys)
-    a = App(config, r2)
-    async with a.run_test(size=(200, 40)) as pilot:
-        assert "✗ kurator" in tekst(a, "#status")
-        await a.poll()
-        await a.kurator.ferdig()
-        await pilot.pause()
-        assert len(r2.kurator_kall) == 1 and "✗ kurator" not in tekst(a, "#status")
-        assert a.db.kurator_jobber("feilet") == []
-
-
-async def test_k_åpner_kunnskapsbasen_og_committer_endringene(config):
-    kjørt = []
-
-    class K(App):
-        def i_terminal(self, argv):
-            kjørt.append(argv)
-            (self.config.kunnskapsbase / "stil.md").write_text("- Fra editoren\n")
-            return 0
-
-    a = K(config)
-    async with a.run_test(size=(160, 40)) as pilot:
-        await pilot.press("k")
-        await pilot.pause()
-        assert kjørt[0][-1] == str(config.kunnskapsbase)
-        assert logg(config.kunnskapsbase) == ["Sander Hurlen|manuelt: endringer"]
+    r = FalskRunner(bare_nordlys)
+    m = start(r)
+    await poll(m)
+    await m.kurator.ferdig()
+    assert len(r.kurator_kall) == 1 and m.db.kurator_jobber("feilet") == []

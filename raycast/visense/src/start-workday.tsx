@@ -1,9 +1,9 @@
 // Start of the day, no Claude: fleet is the plan. Shows the time account's balance with the
 // days that miss a start or end (⌘T fills in the newest), my launchd jobs that aren't ✓
 // (`chores status`) and the last note, where I wrote where I stopped. ↵ starts the day now
-// (or keeps today's logged start): `workday start`, then Ghostty with fleet in tab 1 (splits
-// `claude agents` to its left by itself) and tower in tab 2, logging in only when the session
-// no longer works, then Outlook and Teams. Whatever already runs is left alone. ⌘S starts it
+// (or keeps today's logged start): `workday start`, then Ghostty with fleet (splits
+// `claude agents` to its left by itself, and runs tower's engine in the background), logging in to Azure
+// and Graph only when the session no longer works, then Outlook and Teams. Whatever already runs is left alone. ⌘S starts it
 // at another time.
 
 import { Action, ActionPanel, Detail, Form, Icon, Toast, closeMainWindow, open, showToast, useNavigation } from "@raycast/api";
@@ -55,8 +55,7 @@ async function startDay(tid?: string) {
   await closeMainWindow();
   if (tid || !logged("start")) execFileSync(join(HOME, ".dotfiles/bin/workday"), ["start", ...(tid ? [tid] : [])]);
   const cmds: string[] = [];
-  if (!running("fleet")) cmds.push("az account get-access-token -o none 2>/dev/null || az login; fleet");
-  if (!running("tower")) cmds.push("tower login --ved-behov && tower");
+  if (!running("fleet")) cmds.push("az account get-access-token -o none 2>/dev/null || az login; tower login --ved-behov; fleet");
   if (cmds.length) await runAppleScript(GHOSTTY, [join(HOME, "visense"), ...cmds]);
   await open("/Applications/Microsoft Outlook.app");
   await open("/Applications/Microsoft Teams.app");

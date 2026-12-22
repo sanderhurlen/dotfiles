@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -88,3 +90,76 @@ class FalskRunner:
 @pytest.fixture
 def runner() -> FalskRunner:
     return FalskRunner()
+
+
+NORDLYS = "mail:AAQkADMock-nordlys-erp"
+AZURE = "mail:AAQkADMock-azure-newsletter"
+
+
+def bare_nordlys(prompt: str) -> dict:
+    return {"kategori": "svar" if "ERP" in prompt else "info", "haster": False, "sammendrag": "s", "begrunnelse": "b"}
+
+
+def endre(config, tråd_id: str, melding: dict) -> None:
+    """Legger en Melding til i trådfila, slik synken ville."""
+    sti = config.rot / "mail" / f"{tråd_id.removeprefix('mail:')}.json"
+    data = json.loads(sti.read_text())
+    data["value"].append({**data["value"][-1], "receivedDateTime": "2026-10-07T10:59:00Z",
+                          "from": data["value"][0]["from"], **melding})
+    sti.write_text(json.dumps(data))
+    os.utime(sti, ns=(0, sti.stat().st_mtime_ns + 1_000_000))
+
+
+def ny_melding(config, tråd_id: str, id: str, tekst: str = "Ny melding") -> None:
+    endre(config, tråd_id, {"id": id, "body": {"contentType": "text", "content": tekst}})
+
+
+def mitt_svar(config, tråd_id: str, tekst: str = "Svarte fra Outlook") -> None:
+    endre(config, tråd_id, {"id": "mitt-svar", "body": {"contentType": "text", "content": tekst},
+                            "from": {"emailAddress": {"name": MEG.navn, "address": MEG.adresse}}})
+
+
+@pytest.fixture
+async def start(config):
+    """start(runner, kanaler=…, **config) → en Motor mot config.db; stoppes etter testen. Tiden er `m.klokke`."""
+    from dataclasses import replace
+
+    from tower.config import lag_kanaler
+    from tower.db import Db
+    from tower.motor import Motor
+
+    motorer = []
+
+    def start(runner=None, kanaler=None, varsle=lambda *_: None, kanaler_=("mail",), **felt) -> Motor:
+        c = replace(config, kanaler=kanaler_, **felt)
+        m = Motor(c, kanaler or lag_kanaler(c), Db(c.db), runner or FalskRunner(bare_nordlys), nå=lambda: m.klokke,
+                  varsle=varsle)
+        m.klokke = NÅ
+        motorer.append(m)
+        return m
+
+    yield start
+    for m in motorer:
+        await m.stopp()
+
+
+async def ro(m) -> None:
+    """Til agentene er ferdige og kladdene er synket."""
+    import asyncio
+
+    while m.agenter.kø or m.agenter.kjørende or m._oppgaver:
+        await m.agenter.ferdig()
+        await asyncio.gather(*m._oppgaver)
+        await asyncio.sleep(0)
+
+
+async def poll(m) -> None:
+    await m.poll()
+    await ro(m)
+
+
+async def gjør(m, tråd_id: str, handling: str, arg: str = "") -> str | None:
+    """Det fleet bestiller."""
+    feil = await m.utfør(tråd_id, m.rader[tråd_id].siste_melding_id, handling, arg)
+    await ro(m)
+    return feil

@@ -10,7 +10,7 @@ from tower.tests.conftest import MEG
 
 
 def kanal(config) -> MailKanal:
-    return MailKanal(GraphFil(config.rot / "mail", config.outbox), MEG)
+    return MailKanal(GraphFil(config.rot / "mail"), MEG)
 
 
 def test_html_til_tekst():
@@ -60,25 +60,3 @@ async def test_halvskrevet_fil_prøves_igjen(config):
     sti.write_text(json.dumps(data))
     os.utime(sti, ns=(0, sti.stat().st_mtime_ns + 1_000_000))
     assert [t.id for t in await k.hent()] == ["mail:ny"]
-
-
-async def test_svar_skriver_outbox_og_trådfil(config):
-    k = kanal(config)
-    await k.hent()
-    await k.svar("mail:AAQkADMock-fyi-cc", "Takk, Marte.")
-
-    [ut] = list(config.outbox.iterdir())
-    req = json.loads(ut.read_text())
-    assert req == {
-        "_towerChannel": "mail",
-        "method": "POST",
-        "path": "/me/messages/AAMkADMock-fyi-cc-1/replyAll",
-        "body": {"comment": "Takk, Marte."},
-    }
-
-    [t] = await k.hent()
-    assert t.siste.fra_meg and t.siste.tekst == "Takk, Marte."
-    assert t.emne == "Re: Møtereferat oppstartsmøte"
-    assert t.meldinger[-1].id.startswith("AAMkADMock-fyi-cc-1-svar-")
-    assert {p.navn for p in t.siste.til} == {"Marte Lie", "Kari Nordby"}
-    assert all(p.adresse != MEG.adresse for p in t.siste.til + t.siste.cc)

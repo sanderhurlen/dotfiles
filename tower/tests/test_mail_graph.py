@@ -78,7 +78,7 @@ async def test_kladd_lages_hentes_og_slettes_aldri_sendt(tmp_path):
     graph = FalskGraph([melding("a1", "A", "INN")], kladder=[
         {"id": "k1", "webLink": "https://owa/k1", "uniqueBody": {"content": "Hei \r\nDet passer.\r\n"}}])
     (tmp_path / "mail").mkdir()
-    kanal = MailKanal(GraphFil(tmp_path / "mail", tmp_path / "outbox"), MEG, MailGraph(graph, tmp_path / "mail"))
+    kanal = MailKanal(GraphFil(tmp_path / "mail"), MEG, MailGraph(graph, tmp_path / "mail"))
     [tråd] = await kanal.hent()
     assert kanal.kladder() == {"k1": Kladd("k1", "https://owa/k1", "Hei\nDet passer.")}
     assert kanal.kladder() is None  # ikke hentet på nytt
@@ -90,8 +90,6 @@ async def test_kladd_lages_hentes_og_slettes_aldri_sendt(tmp_path):
     await kanal.slett_kladd("k1")
     await kanal.slett_kladd("borte")  # slettet allerede er ok
     assert graph.kall_logg[-2][:2] == ("DELETE", "/me/messages/k1")
-    with pytest.raises(RuntimeError):
-        await kanal.svar(tråd.id, "hei")
     assert not any("/send" in p or p.endswith("/replyAll") for _, p, _ in graph.kall_logg)
 
 
@@ -107,7 +105,7 @@ def test_graph_nekter_å_sende(tmp_path):
 async def test_tråd_slettet_i_outlook_forsvinner(tmp_path):
     graph = FalskGraph([melding("a1", "A", "INN"), melding("b1", "B", "INN")])
     (tmp_path / "mail").mkdir()
-    kanal = MailKanal(GraphFil(tmp_path / "mail", tmp_path / "outbox"), MEG, MailGraph(graph, tmp_path / "mail"),
+    kanal = MailKanal(GraphFil(tmp_path / "mail"), MEG, MailGraph(graph, tmp_path / "mail"),
                       synk_sekunder=0)
     assert {t.id for t in await kanal.hent()} == {"mail:A", "mail:B"}
     assert kanal.fjernede() == []
@@ -136,7 +134,7 @@ async def test_arkiver_markerer_lest_og_flytter_til_slettede(tmp_path):
         melding("b1", "B", "INN"),
     ])
     (tmp_path / "mail").mkdir()
-    kanal = MailKanal(GraphFil(tmp_path / "mail", tmp_path / "outbox"), MEG, MailGraph(graph, tmp_path / "mail"))
+    kanal = MailKanal(GraphFil(tmp_path / "mail"), MEG, MailGraph(graph, tmp_path / "mail"))
     await kanal.hent()
     graph.kall_logg.clear()
     await kanal.arkiver("mail:A")

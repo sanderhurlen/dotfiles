@@ -6,12 +6,11 @@ from dataclasses import replace
 import pytest
 
 from tower.agent import AgentFeil, ClaudeRunner, Resultat, Verktøy, tolk
-from tower.config import Config, last
+from tower.config import last
 from tower.db import Db
-from tower.tests.conftest import NÅ, FalskRunner
-from tower.tests.test_app import NORDLYS, tekst
+from tower.innboks import les
+from tower.tests.conftest import NORDLYS, NÅ, FalskRunner, bare_nordlys, gjør, poll
 from tower.tests.test_db import T, tråd
-from tower.tests.test_handlinger import App, bare_nordlys, klar
 from tower.utkast import INSTRUKS_VERKTØY, SCHEMA_RESEARCH, Research, kilde, skriv_utkast
 
 # --- kilde-validering
@@ -129,7 +128,7 @@ def test_research_lagres_og_regenerering_erstatter_forrige(tmp_path):
     db = Db(tmp_path / "tower.db")
     db.registrer(tråd(False), NÅ, 7)
     db.lagre_triage("mail:x", "m0", T, NÅ)
-    v1 = db.lagre_utkast(db.nytt_utkast("mail:x", "m0", NÅ), "v1", (), NÅ)
+    db.lagre_utkast(db.nytt_utkast("mail:x", "m0", NÅ), "v1", (), NÅ)
     v2 = db.nytt_utkast("mail:x", "m0", NÅ, "kortere")
     assert db.rad("mail:x").utkast == v2 and db.rad("mail:x").trenger_utkast
     v2 = db.lagre_utkast(v2, "v2", (), NÅ, (Research("Uke 46", "visense/docs/a.md:1"),))
@@ -152,7 +151,7 @@ def test_mislykket_regenerering_lar_forrige_versjon_stå(tmp_path):
     assert rad.utkast.versjon == 2 and rad.utkast.status == "utdatert" and rad.regenerering_feil is None
 
 
-# --- i appen
+# --- i motoren
 
 
 def svar_med_research(kilde_: str):
@@ -172,106 +171,51 @@ def med_kilder(config, tmp_path):
     return replace(config, kilder=(visense,))
 
 
-async def regenerer(pilot, instruks: str) -> None:
-    await pilot.press("r")
-    await pilot.pause()
-    if instruks:
-        await pilot.press(*instruks)
-    await pilot.press("enter")
-    await pilot.pause()
-
-
-async def test_regenerer_med_instruks_bruker_verktøy_og_viser_kilder(med_kilder):
+async def test_med_instruks_får_agenten_verktøy_og_kildene_lagres(start, med_kilder):
     visense = med_kilder.kilder[0]
     r = FalskRunner(bare_nordlys, utkast=svar_med_research(f"{visense}/docs/leveranse.md:1"))
-    a = App(med_kilder, r)
-    async with a.run_test(size=(160, 40)) as pilot:
-        await klar(a, pilot)
-        a.db.lagre_redigert(a.rader[NORDLYS].utkast, "Hei Kari\n\nMin versjon.", NÅ)
-        a.rader[NORDLYS] = a.db.rad(NORDLYS)
-        await regenerer(pilot, "sjekk leveranse")
-        await a.agenter.ferdig()
-        await pilot.pause()
-
-        assert r.verktøy[0] is None and r.verktøy[-1].kataloger == (med_kilder.kunnskapsbase, visense)
-        assert r.instrukser[-1] == INSTRUKS_VERKTØY
-        p = r.utkast_kall[-1]
-        assert "<instruks>\nsjekk leveranse\n</instruks>" in p and "Min versjon." in p  # min redigering er forrige
-        v1, v2 = a.db.versjoner(NORDLYS)
-        assert (v1.status, v2.status, v2.instruks) == ("forkastet", "klart", "sjekk leveranse")
-        assert v2.research == (Research("Levering uke 46", "visense/docs/leveranse.md:1"),)
-        assert any("1 kilde utenfor" in s for s in v2.sjekk)
-        innhold = tekst(a, "#utkast")
-        assert "↺ sjekk leveranse" in innhold and "Kilder" in innhold and "visense/docs/leveranse.md:1" in innhold
-        assert innhold.index("Kilder") < innhold.index("Levering uke 46.")
-        assert a.db.con.execute("SELECT jobb FROM kjoring ORDER BY rowid DESC LIMIT 1").fetchone() == ("regenerer",)
+    m = start(r, kilder=med_kilder.kilder)
+    await poll(m)
+    m.db.kladd_endret(m.rader[NORDLYS].utkast, "Hei Kari\n\nMin versjon.", NÅ)
+    await gjør(m, NORDLYS, "utkast", "sjekk leveranse")
+    assert r.verktøy[0] is None and r.verktøy[-1].kataloger == (med_kilder.kunnskapsbase, visense)
+    assert r.instrukser[-1] == INSTRUKS_VERKTØY
+    p = r.utkast_kall[-1]
+    assert "<instruks>\nsjekk leveranse\n</instruks>" in p and "Min versjon." in p  # min redigering er forrige
+    v1, v2 = m.db.versjoner(NORDLYS)
+    assert (v1.status, v2.status, v2.instruks) == ("forkastet", "klart", "sjekk leveranse")
+    assert v2.research == (Research("Levering uke 46", "visense/docs/leveranse.md:1"),)
+    assert any("1 kilde utenfor" in s for s in v2.sjekk)
+    assert m.db.con.execute("SELECT jobb FROM kjoring ORDER BY rowid DESC LIMIT 1").fetchone() == ("regenerer",)
 
 
-async def test_regenerer_tom_instruks_prøver_igjen_uten_verktøy(config):
+async def test_uten_instruks_prøver_den_igjen_uten_verktøy(start):
     r = FalskRunner(bare_nordlys)
-    a = App(config, r)
-    async with a.run_test(size=(160, 40)) as pilot:
-        await klar(a, pilot)
-        await regenerer(pilot, "")
-        await a.agenter.ferdig()
-        await pilot.pause()
-        assert r.verktøy == [None, None] and "<instruks>" not in r.utkast_kall[-1]
-        assert [(v.status, v.instruks) for v in a.db.versjoner(NORDLYS)] == [("forkastet", None), ("klart", None)]
+    m = start(r)
+    await poll(m)
+    await gjør(m, NORDLYS, "utkast")
+    assert r.verktøy == [None, None] and "<instruks>" not in r.utkast_kall[-1]
+    assert [(v.status, v.instruks) for v in m.db.versjoner(NORDLYS)] == [("forkastet", None), ("klart", None)]
 
 
-async def test_regenerer_instruks_over_flere_linjer(config):
-    r = FalskRunner(bare_nordlys)
-    a = App(config, r)
-    async with a.run_test(size=(160, 40)) as pilot:
-        await klar(a, pilot)
-        await pilot.press("r")
-        await pilot.pause()
-        await pilot.press(*"kortere", "shift+enter", *"du-form", "ctrl+j", *"ingen hilsen", "enter")
-        await pilot.pause()
-        await a.agenter.ferdig()
-        await pilot.pause()
-        assert "<instruks>\nkortere\ndu-form\ningen hilsen\n</instruks>" in r.utkast_kall[-1]
-        assert a.db.versjoner(NORDLYS)[-1].instruks == "kortere\ndu-form\ningen hilsen"
-
-
-async def test_regenerer_avbrutt_med_escape(config):
-    r = FalskRunner(bare_nordlys)
-    a = App(config, r)
-    async with a.run_test(size=(160, 40)) as pilot:
-        await klar(a, pilot)
-        await pilot.press("r")
-        await pilot.pause()
-        await pilot.press("escape")
-        await pilot.pause()
-        assert len(a.db.versjoner(NORDLYS)) == 1 and len(a.screen_stack) == 1
-
-
-async def test_regenerering_som_feiler_lar_forrige_stå_og_kan_sendes(config):
+async def test_regenerering_som_feiler_lar_forrige_stå(start):
     def utkast(prompt):
         if "<instruks>" in prompt:
             raise AgentFeil("tak: budsjett brukt opp", 0.25)
         return {"tekst": "Hei\n\nFredag passer.", "sjekk": []}
 
     r = FalskRunner(bare_nordlys, utkast=utkast)
-    a = App(config, r)
-    async with a.run_test(size=(160, 40)) as pilot:
-        await klar(a, pilot)
-        await regenerer(pilot, "lengre")
-        await a.agenter.ferdig()
-        await pilot.pause()
-        assert len(r.utkast_kall) == 2  # ingen nye forsøk med verktøy
-        rad = a.rader[NORDLYS]
-        assert rad.utkast.versjon == 1 and rad.regenerering_feil == "tak: budsjett brukt opp"
-        assert ("Regenerering feilet: tak: budsjett brukt opp", "error") in a.varsler
-        innhold = tekst(a, "#utkast")
-        assert "Regenerering feilet" in innhold and "Fredag passer." in innhold
-        await pilot.press("s", "y")
-        await a.workers.wait_for_complete()
-        await pilot.pause()
-        assert [v.status for v in a.db.versjoner(NORDLYS)] == ["sendt", "forkastet"]
+    m = start(r)
+    await poll(m)
+    await gjør(m, NORDLYS, "utkast", "lengre")
+    assert len(r.utkast_kall) == 2  # ingen nye forsøk med verktøy
+    rad = m.rader[NORDLYS]
+    assert rad.utkast.versjon == 1 and rad.regenerering_feil == "tak: budsjett brukt opp"
+    s = next(s for s in les(m.config.db, NÅ).saker if s.id == NORDLYS)
+    assert s.utkast == "Hei\n\nFredag passer." and s.feil == "tak: budsjett brukt opp"
 
 
-async def test_regenerer_feilet_utkast_og_nektes_der_det_ikke_gir_mening(config):
+async def test_feilet_utkast_kan_skrives_på_nytt(start):
     feil = [True]
 
     def utkast(prompt):
@@ -279,27 +223,9 @@ async def test_regenerer_feilet_utkast_og_nektes_der_det_ikke_gir_mening(config)
             raise AgentFeil("timeout")
         return {"tekst": "Hei", "sjekk": []}
 
-    a = App(config, FalskRunner(bare_nordlys, utkast=utkast))
-    async with a.run_test(size=(160, 40)) as pilot:
-        await klar(a, pilot)
-        assert a.rader[NORDLYS].utkast.status == "feilet"
-        feil[0] = False
-        await regenerer(pilot, "")
-        await a.agenter.ferdig()
-        await pilot.pause()
-        assert a.rader[NORDLYS].utkast.status == "klart" and a.rader[NORDLYS].regenerering_feil is None
-
-        await pilot.press("a")  # avvist: ikke aktiv
-        await pilot.pause()
-        from tower.tests.test_app import velg
-        velg(a, NORDLYS)
-        await pilot.pause()
-        await pilot.press("r")
-        await pilot.pause()
-        assert len(a.screen_stack) == 1 and a.varsler[-1] == ("Tråden er ikke aktiv", "warning")
-
-        velg(a, "mail:AAQkADMock-azure-newsletter")  # info: ingen utkast
-        await pilot.pause()
-        await pilot.press("r")
-        await pilot.pause()
-        assert a.varsler[-1] == ("Ingen utkast å regenerere", "warning")
+    m = start(FalskRunner(bare_nordlys, utkast=utkast))
+    await poll(m)
+    assert m.rader[NORDLYS].utkast.status == "feilet"
+    feil[0] = False
+    await gjør(m, NORDLYS, "utkast")
+    assert m.rader[NORDLYS].utkast.status == "klart" and m.rader[NORDLYS].regenerering_feil is None

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import html
-import json
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -136,55 +135,4 @@ class MailKanal:
             return
         if tråd_id not in self._filer:
             raise KeyError(f"ukjent Tråd: {tråd_id}")
-        # Mock: requestene som én Graph-batch i outbox, og samtalen er borte fra innboksen.
-        sti = self._filer[tråd_id]
-        requests = []
-        for m in json.loads(sti.read_text())["value"]:
-            requests += [{"method": "PATCH", "url": f"/me/messages/{m['id']}", "body": {"isRead": True}},
-                         {"method": "POST", "url": f"/me/messages/{m['id']}/move",
-                          "body": {"destinationId": "deleteditems"}}]
-        for i, r in enumerate(requests, 1):
-            r["id"] = str(i)
-            r["headers"] = {"Content-Type": "application/json"}
-        self.transport.skriv_outbox(NAVN, tråd_id, {"method": "POST", "path": "/$batch",
-                                                   "body": {"requests": requests}})
-        sti.unlink(missing_ok=True)
-
-    async def svar(self, tråd_id: str, tekst: str) -> None:
-        await asyncio.to_thread(self._svar, tråd_id, tekst)
-
-    def _svar(self, tråd_id: str, tekst: str) -> None:
-        if self.graph:
-            raise RuntimeError("ekte mail sendes aldri fra tower, bare som kladd")
-        if tråd_id not in self._filer:
-            raise KeyError(f"ukjent Tråd: {tråd_id}")
-        mål = self._siste[tråd_id]
-        self.transport.skriv_outbox(NAVN, tråd_id, {
-            "method": "POST",
-            "path": f"/me/messages/{mål['id']}/replyAll",
-            "body": {"comment": tekst},
-        })
-        # Mock-siden av Graph: Sendte elementer dukker opp i samme samtale.
-        meg = self.meg.adresse.lower()
-        avsender = _person(mål.get("from"))
-        til = [avsender] if avsender.adresse.lower() != meg else []
-        til += [p for p in map(_person, mål.get("toRecipients") or []) if p.adresse.lower() != meg]
-        cc = [p for p in map(_person, mål.get("ccRecipients") or []) if p.adresse.lower() != meg]
-        nå = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        emne = mål.get("subject") or ""
-        self.transport.legg_til(self._filer[tråd_id], "value", {
-            "id": f"{mål['id']}-svar-{nå}",
-            "conversationId": mål.get("conversationId"),
-            "subject": emne if emne.upper().startswith("RE:") else f"RE: {emne}",
-            "from": _graph_person(self.meg),
-            "toRecipients": [_graph_person(p) for p in til],
-            "ccRecipients": [_graph_person(p) for p in cc],
-            "replyTo": [],
-            "receivedDateTime": nå,
-            "sentDateTime": nå,
-            "body": {"contentType": "text", "content": tekst},
-            "bodyPreview": " ".join(tekst.split())[:255],
-            "isRead": True,
-            "importance": "normal",
-            "hasAttachments": False,
-        })
+        self._filer[tråd_id].unlink(missing_ok=True)

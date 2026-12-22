@@ -3,7 +3,7 @@
 # workday — the day's start and end, and the time account. No Claude: fleet is the plan,
 # git and fleet already know what happened; the note is my own line on where I stopped.
 #
-#   workday end [-t HH:MM] [-n <neste>]     log the end, now or at HH:MM, stop fleet and tower,
+#   workday end [-t HH:MM] [-n <neste>]     log the end, now or at HH:MM, stop fleet,
 #                                           prune finished agents and worktrees, then write
 #                                           today's note: hours, saldo and where I stopped
 #   workday last                            the last note
@@ -314,9 +314,8 @@ cmd_end() {
   done
   stamp end "$tid"
 
-  # fleet's caffeinate is tied to its pid (-w), so it ends with fleet.
+  # caffeinate and tower's engine are tied to fleet's pid, so they end with it.
   pkill -TERM -f "$HOME/.dotfiles/bin/fleet"
-  pkill -TERM -f "$HOME/.dotfiles/bin/tower"
   fleet prune >/dev/null 2>&1
   fleet clean >/dev/null 2>&1
 

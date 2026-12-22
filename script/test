@@ -1,9 +1,17 @@
 #!/bin/sh
 #
-# script/test — the tests: the ADO bins (ado/tests) and tower (tower/tests).
-# Arguments go to pytest, e.g. script/test -k retry
+# script/test — the tests: the ADO bins (ado/tests) and tower (tower/tests), side by side. Both run to the end,
+# and it fails when either does. Arguments go to pytest, e.g. script/test -k retry
 
-set -e
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
+out=$(mktemp) || exit 1
+trap 'rm -f "$out"' EXIT
+uv run -q --with pytest --with pytest-asyncio pytest -q -o asyncio_mode=auto -W ignore::pytest.PytestDeprecationWarning \
+  tower/tests "$@" >"$out" 2>&1 &
 uv run -q --with pytest pytest -q ado/tests "$@"
-uv run -q --with pytest --with pytest-asyncio --with 'textual>=8,<9' pytest -q -o asyncio_mode=auto tower/tests "$@"
+ado=$?
+wait $!
+tower=$?
+cat "$out"
+# 5: no test matched, as when -k names one that's in the other half
+case "$ado $tower" in "0 0" | "0 5" | "5 0") exit 0 ;; *) exit 1 ;; esac

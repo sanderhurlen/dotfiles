@@ -1,23 +1,18 @@
-"""Ekte Teams: personlige chatter fra Graph blir trådfiler, og svar kopieres fra tower i stedet for å sendes."""
+"""Ekte Teams: personlige chatter fra Graph blir trådfiler, og tower kan ikke sende noe."""
 
 from __future__ import annotations
 
-import dataclasses
 import json
-import os
 import urllib.parse
 from datetime import datetime, timezone
 
 import pytest
-from textual.widgets import DataTable
 
-from tower.app import tråd_markup
 from tower.graph import Graph, GraphFeil
 from tower.kanal.graph_fil import GraphFil
 from tower.kanal.teams import TeamsKanal
 from tower.kanal.teams_graph import TeamsGraph
-from tower.tests.conftest import MEG, FalskRunner
-from tower.tests.test_handlinger import App, klar
+from tower.tests.conftest import MEG
 
 NÅ = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
 ALLTID = 36500  # kanalen synker mot ekte klokke: vinduet må dekke de faste datoene over
@@ -95,31 +90,19 @@ def test_synk_tar_personlige_chatter_innenfor_vinduet(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["19_a_unq.json"]  # gruppa er for gammel nå
 
 
-async def test_kanal_med_graph_gir_tråder_og_sender_aldri(tmp_path):
+async def test_kanal_med_graph_gir_tråder(tmp_path):
     graph = FalskGraph([[chat("19:a@unq")]], {"19:a@unq": [melding("1")]})
     (tmp_path / "teams").mkdir()
-    kanal = TeamsKanal(GraphFil(tmp_path / "teams", tmp_path / "outbox"), MEG, TeamsGraph(graph, tmp_path / "teams"),
+    kanal = TeamsKanal(GraphFil(tmp_path / "teams"), MEG, TeamsGraph(graph, tmp_path / "teams"),
                        dager=ALLTID, synk_sekunder=0)
     [tråd] = await kanal.hent()
     assert tråd.id == "teams:19:a@unq" and tråd.emne == "Ola Berg" and tråd.siste.fra.adresse == "ola@visense.no"
     assert kanal.lenke(tråd.id) == "https://teams/19:a@unq"
-    with pytest.raises(RuntimeError, match="kopier"):
-        await kanal.svar(tråd.id, "hei")
+    assert kanal.adresse(tråd.id) == "ola@visense.no"
 
     graph.sider = [[]]
     assert await kanal.hent() == []
     assert kanal.fjernede() == [tråd.id]
-
-
-async def test_historikken_har_nyeste_øverst(tmp_path):
-    graph = FalskGraph([[chat("19:a@unq")]], {"19:a@unq": [
-        melding("1", tid="2026-10-22T07:00:00Z", body={"content": "først"}),
-        melding("2", tid="2026-10-22T08:00:00Z", body={"content": "sist"})]})
-    (tmp_path / "teams").mkdir()
-    kanal = TeamsKanal(GraphFil(tmp_path / "teams", tmp_path / "outbox"), MEG, TeamsGraph(graph, tmp_path / "teams"), dager=ALLTID)
-    [tråd] = await kanal.hent()
-    tekst = tråd_markup(tråd)
-    assert tekst.index("sist") < tekst.index("først")
 
 
 def test_graph_nekter_å_sende_teams_og_krever_ny_innlogging_for_nye_scopes(tmp_path):
@@ -130,38 +113,3 @@ def test_graph_nekter_å_sende_teams_og_krever_ny_innlogging_for_nye_scopes(tmp_
     (tmp_path / "token.json").write_text(json.dumps({"access_token": "a", "refresh_token": "r", "utløper": 9e12}))
     with pytest.raises(GraphFeil, match="tower login"):
         g.token()
-
-
-def lag(config) -> App:
-    config = dataclasses.replace(config, kanaler=("teams",), graph=("teams",))
-    a = App(config, FalskRunner(), kanaler=[TeamsKanal(GraphFil(config.rot / "teams", config.outbox), MEG)])
-    a.kopiert = []
-    a.kopier = a.kopiert.append
-    return a
-
-
-async def test_teams_utkast_kopieres_og_chatten_åpnes(config):
-    a = lag(config)
-    async with a.run_test(size=(160, 40)) as pilot:
-        await klar(a, pilot, OLA)
-        await pilot.press("s")
-        assert a.varsler[-1] == ("Sendes fra Teams: c kopierer utkastet, o åpner chatten", "warning")
-        assert not config.outbox.exists() or not any(config.outbox.iterdir())
-
-        await pilot.press("c")
-        assert a.kopiert == ["Hei\n\nDet passer.\n\n--\nSander\nVisense"]
-        assert a.varsler[-1] == ("Utkastet er kopiert, o åpner chatten", "information")
-        await pilot.press("o")
-        assert a.åpnet == ["https://teams.microsoft.com/l/chat/19:u-ola_u-sander@unq.gbl.spaces/0"]
-
-        # Limt inn og sendt i Teams: svaret dukker opp i chatten
-        sti = config.rot / "teams" / "ola-pr.json"
-        data = les(sti)
-        data["value"].append({**data["value"][-1], "id": "mitt-svar", "createdDateTime": "2026-10-07T10:59:00Z",
-                              "from": {"user": {"id": "u-sander", "displayName": MEG.navn}}})
-        sti.write_text(json.dumps(data))
-        os.utime(sti, ns=(0, sti.stat().st_mtime_ns + 1_000_000))
-        await a.poll()
-        await pilot.pause()
-        assert a.rader[OLA].status == "besvart"
-        assert OLA not in [k.value for k in a.query_one(DataTable).rows]  # besvarte Teams-chatter vises ikke

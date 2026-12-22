@@ -251,7 +251,7 @@ _bins_chores() {
   case $sub in
     (sync) _arguments '*:only these (dir names):_bins_repos' '(-n --dry-run)'{-n,--dry-run}'[fetch, say what would happen, move nothing]' '--notify[macOS notification when a fetch fails]' ;;
     (mise) _arguments '*:only these (dir names):_bins_repos' '--notify[macOS notification when a repo needs something]' ;;
-    (status) _arguments '1::one job in detail\: what it does, what failed, what to do (sync, mise, …):_bins_jobs' '--json[as JSON, for fleet and tower]' ;;
+    (status) _arguments '1::one job in detail\: what it does, what failed, what to do (sync, mise, …):_bins_jobs' '--json[as JSON, for fleet]' ;;
     (help) ;;
   esac
 }

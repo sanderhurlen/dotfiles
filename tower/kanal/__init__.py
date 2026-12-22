@@ -62,10 +62,6 @@ class Kanal(Protocol):
         """Id-er til Tråder som er borte siden forrige `hent` (f.eks. slettet i Outlook)."""
         ...
 
-    async def svar(self, tråd_id: str, tekst: str) -> None:
-        """Sender svar på Tråden. Kaster ved feil."""
-        ...
-
 
 class Arkiv(Protocol):
     """Mail: arkivert er lest og flyttet til Slettede elementer. Teams: skjult i tower til neste Melding."""
@@ -76,7 +72,7 @@ class Arkiv(Protocol):
 
 
 class Kladder(Protocol):
-    """Kanaler med ekte Graph (`config.graph`): svar blir Kladder, aldri sendt herfra."""
+    """Kanaler med ekte Graph (`config.graph`): svar blir Kladder. Ingen kanal kan sende."""
 
     async def lag_kladd(self, tråd_id: str, tekst: str) -> Kladd:
         ...

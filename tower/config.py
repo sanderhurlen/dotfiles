@@ -51,10 +51,6 @@ class Config:
         return self.rot / "tower.db"
 
     @property
-    def outbox(self) -> Path:
-        return self.rot / "outbox"
-
-    @property
     def kunnskapsbase(self) -> Path:
         return self.rot / "kunnskapsbase"
 
@@ -106,7 +102,7 @@ def lag_kanaler(config: Config) -> list[Kanal]:
                 from tower.kanal.mail_graph import MailGraph
 
                 graph = MailGraph(Graph(), katalog)
-            kanaler.append(MailKanal(GraphFil(katalog, config.outbox), config.meg, graph, config.dager_for("mail"),
+            kanaler.append(MailKanal(GraphFil(katalog), config.meg, graph, config.dager_for("mail"),
                                      config.synk_sekunder))
         elif navn == "teams":
             graph = None
@@ -115,7 +111,7 @@ def lag_kanaler(config: Config) -> list[Kanal]:
                 from tower.kanal.teams_graph import TeamsGraph
 
                 graph = TeamsGraph(Graph(), katalog)
-            kanaler.append(TeamsKanal(GraphFil(katalog, config.outbox), config.meg, graph, config.dager_for("teams"),
+            kanaler.append(TeamsKanal(GraphFil(katalog), config.meg, graph, config.dager_for("teams"),
                                       config.synk_sekunder))
         else:
             raise ValueError(f"ukjent kanal i config: {navn}")

@@ -14,7 +14,7 @@ REFERAT = "teams:19:mock-referat@thread.v2"
 
 
 def kanal(config) -> TeamsKanal:
-    return TeamsKanal(GraphFil(config.rot / "teams", config.outbox), MEG)
+    return TeamsKanal(GraphFil(config.rot / "teams"), MEG)
 
 
 async def test_graph_til_domene(config):
@@ -50,38 +50,10 @@ async def test_systemhendelse_alene_gir_ingen_tråd(config):
     assert RELEASE not in {t.id for t in await kanal(config).hent()}
 
 
-async def test_svar_skriver_outbox_og_trådfil(config):
-    k = kanal(config)
-    await k.hent()
-    await k.svar(OLA, "Ja, ser på den etter lunsj.")
-
-    [ut] = list(config.outbox.iterdir())
-    assert json.loads(ut.read_text()) == {
-        "_towerChannel": "teams",
-        "method": "POST",
-        "path": "/chats/19:u-ola_u-sander@unq.gbl.spaces/messages",
-        "body": {"body": {"contentType": "text", "content": "Ja, ser på den etter lunsj."}},
-    }
-
-    [t] = await k.hent()
-    assert t.id == OLA
-    assert t.siste.fra_meg and t.siste.tekst == "Ja, ser på den etter lunsj."
-    assert t.siste.fra == MEG
-    assert [p.navn for p in t.siste.til] == ["Ola Berg"]
-    data = json.loads((config.rot / "teams" / "ola-pr.json").read_text())
-    assert data["value"][-1]["from"]["user"]["id"] == "u-sander"
-
-
-async def test_svar_på_ukjent_tråd_kaster(config):
-    with pytest.raises(KeyError):
-        await kanal(config).svar("teams:finnes-ikke", "hei")
-
-
 async def test_arkivert_er_skjult_til_neste_melding_også_etter_omstart(config):
     k = kanal(config)
     await k.hent()
     await k.arkiver(OLA)
-    assert list(config.outbox.glob("*")) == []  # aldri noe mot Teams
 
     k = kanal(config)
     assert OLA not in {t.id for t in await k.hent()}

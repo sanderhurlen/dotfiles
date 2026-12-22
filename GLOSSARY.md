@@ -1,6 +1,6 @@
 # Tower
 
-Terminal-cockpit som forbereder svar på innkommende jobbkommunikasjon, slik at jeg bare vurderer og sender.
+Motoren fleet kjører i bakgrunnen: forbereder svar på innkommende jobbkommunikasjon, slik at jeg bare vurderer og sender. Fleet viser den under `tab`.
 
 ## Language
 

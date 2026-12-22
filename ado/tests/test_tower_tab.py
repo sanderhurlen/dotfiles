@@ -144,3 +144,28 @@ def test_without_tower_the_tab_has_no_warning_and_a_dead_one_says_so(fleet, add)
         fleet.order([], "avvis")
     fleet.tower_db().unlink()
     assert turn(fleet).errors == []
+
+
+def test_engine_runs_while_fleet_does_and_says_so_when_it_cannot(fleet, tmp_path, monkeypatch):
+    import sys
+    e = fleet.Engine()
+    e.keep()
+    assert e.p is None  # tower isn't set up here
+    (tmp_path / "config.json").write_text("{}")
+    fake = tmp_path / "tower"
+    fake.write_text("import time; time.sleep(60)")
+    monkeypatch.setattr(fleet, "TOWER", str(fake))
+    e.keep()
+    first = e.p
+    e.keep()
+    assert e.p is first and first.poll() is None
+    dead = innboks.Innboks(finnes=True)
+    assert e.errors(dead) == ("starter tower …",)
+    e.at -= 60
+    assert "tower kjører ikke" in e.errors(dead)[0]
+    assert e.errors(innboks.Innboks()) == ()
+    e.stop()
+    assert first.poll() is not None
+    e.keep()
+    assert e.p is not first
+    e.stop()

@@ -1,9 +1,9 @@
 #!/usr/bin/env -S uv run -q --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["textual>=8,<9", "pytest>=8", "pytest-asyncio>=0.24"]
+# dependencies = ["pytest>=8", "pytest-asyncio>=0.24"]
 # ///
-# Kjører tower-testene: tower/tests/kjør [pytest-argumenter]. Hold textual-pinnen lik bin/tower.
+# Kjører tower-testene: tower/tests/kjør [pytest-argumenter].
 import sys
 from pathlib import Path
 

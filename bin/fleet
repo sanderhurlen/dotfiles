@@ -83,6 +83,7 @@ ROOTS = [os.path.expanduser(p) for p in os.environ.get("FLEET_ROOTS", "~/visense
 HOME = ROOTS[0]
 WI = os.path.join(os.path.dirname(os.path.realpath(__file__)), "wi")
 WR = os.path.join(os.path.dirname(WI), "wr")
+TOWER = os.path.join(os.path.dirname(WI), "tower")
 PROJECTS = os.path.expanduser("~/.claude/projects")  # <cwd, non-alphanumerics as -> / <sessionId>.jsonl
 AGENTS = f"claude agents --cwd {shlex.quote(HOME)} {SKIP}"  # only sessions started under the first root
 EVENTS = os.path.join(OUT, "events.jsonl")  # what the agents' hooks report (fleet/event.sh), newest last
@@ -2493,7 +2494,7 @@ def menu(x, pilot=None, agents_=None):
 
 # ── tower ───────────────────────────────────────────────────────────────────
 # The other tab: everything that waits for me, whatever it comes from. Mail and Teams are tower's: fleet reads
-# them from tower.db and orders what I choose there (tower/innboks.py), tower does it. What a message says stays
+# them from tower.db and orders what I choose there (tower/innboks.py), `tower motor` does it. What a message says stays
 # in this terminal: screen.txt and state.json only get the counts.
 
 TEAMS_WAIT = 3600  # seconds someone has waited in Teams before it's my turn; what I answer at once never shows
@@ -2502,6 +2503,41 @@ LINK_MAX = 2000  # characters in a Teams link with the text filled in; longer go
 
 def tower_db():
     return data_rot() / "tower.db"
+
+
+class Engine:
+    """`tower motor` in the background while fleet runs: fetches mail and Teams, triages, writes drafts. Only
+    where tower is set up. One runs at a time, so beside another fleet's this one gives up and is tried again,
+    in case that fleet is closed. It stops by itself when fleet is gone, however fleet went."""
+    RETRY = 30  # seconds between starts
+    GRACE = 10  # … before no pulse means something is wrong
+
+    def __init__(self):
+        self.p, self.at, self.log = None, 0.0, os.path.join(OUT, "tower.log")
+
+    def keep(self):
+        if self.p and self.p.poll() is None or time.time() - self.at < self.RETRY \
+                or not (data_rot() / "config.json").exists():
+            return
+        self.at = time.time()
+        os.makedirs(OUT, exist_ok=True)
+        with open(self.log, "w") as f:
+            self.p = subprocess.Popen([sys.executable, TOWER, "motor"], stdin=subprocess.DEVNULL, stdout=f, stderr=f,
+                                      start_new_session=True)
+
+    def errors(self, inn):
+        """What to say about tower: its own errors, or that it isn't there."""
+        if inn.lever or not inn.finnes:
+            return inn.feil
+        return ("starter tower …",) if time.time() - self.at < self.GRACE else (f"tower kjører ikke, se {short(self.log)}",)
+
+    def stop(self):
+        if self.p and self.p.poll() is None:
+            self.p.terminate()
+            try:
+                self.p.wait(5)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
 
 
 def post_age(t):
@@ -2589,8 +2625,8 @@ class Turn:
         return len(self.urgent) + len(self.ready) + len(self.waiting)
 
 
-def my_turn(snap, inn):
-    t = Turn(errors=inn.feil if inn.finnes else ())
+def my_turn(snap, inn, errors=None):
+    t = Turn(errors=inn.feil if errors is None else errors)
     now = time.time()
     for s in inn.saker:
         if s.bestilt in ("avvis", "utsett", "arkiver"):  # ordered: gone here at once, back if tower couldn't
@@ -3255,7 +3291,7 @@ def keep_awake():
 # ── tui ─────────────────────────────────────────────────────────────────────
 
 
-def tui(scr, a):
+def tui(scr, a, engine):
     curses.curs_set(0)
     curses.use_default_colors()
     rich = curses.COLORS >= 256
@@ -3416,12 +3452,13 @@ def tui(scr, a):
             seen = s.agents
         if time.time() - inn_at >= 1:
             inn_at = time.time()
+            engine.keep()
             try:
                 inn = innboks.les(tower_db())
             except (sqlite3.Error, OSError, ValueError) as e:
                 if "locked" not in str(e):  # tower writes: keep what we have, read again in a second
                     inn = innboks.Innboks(feil=(f"tower.db: {e}",), finnes=True)
-        turn = my_turn(s, inn)
+        turn = my_turn(s, inn, engine.errors(inn))
         ls = turn_lines(turn, open_) if tab == "tower" else lines(s, a.all, open_, a.reviewed)
         rows = [x for _, x in ls if x is not None]
         keys_ = [x.key for x in rows]
@@ -3661,10 +3698,13 @@ def cmd_live(a):
     keep_awake()
     locale.setlocale(locale.LC_ALL, "")
     os.environ.setdefault("ESCDELAY", "25")
+    engine = Engine()
     try:
-        curses.wrapper(tui, a)
+        curses.wrapper(tui, a, engine)
     except KeyboardInterrupt:
         pass
+    finally:
+        engine.stop()
 
 
 def cmd_ls(a):
@@ -3873,7 +3913,8 @@ GUIDE = """\
                    PR       s se gjennom, så [y/N] post · e åpne agenten · resten som i fleet
                    agent    a åpne den · s stopp · x fjern
   o              åpner der jeg svarer. Fleet sender aldri mail eller Teams-meldinger.
-  Tower må kjøre: den henter, triagerer og skriver. Fleet leser tower.db og bestiller det jeg velger. Kommer det en ny
+  Fleet kjører `tower motor` i bakgrunnen: den henter, triagerer, skriver og lærer av svarene. Den stopper med fleet.
+  Sluttet innloggingen å virke: `tower login`. Fleet leser tower.db og bestiller det jeg velger. Kommer det en ny
   melding i mellomtiden, gjøres det ikke. screen.txt og state.json får bare antall, aldri innhold.
 
 {b}FLEET, LISTA{r}

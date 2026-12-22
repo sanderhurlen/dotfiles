@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS utkast (
     endret TEXT NOT NULL,
     PRIMARY KEY (trad, versjon)
 );
--- Kurator-kø. Én jobb per Melding jeg svarte på: send i tower og `besvart` fra poll blir samme jobb.
+-- Kurator-kø. Én jobb per Melding jeg svarte på.
 CREATE TABLE IF NOT EXISTS kurator (
     id INTEGER PRIMARY KEY,
     trad TEXT NOT NULL,
@@ -194,8 +194,8 @@ class Db:
     def registrer(self, tråd: Tråd, nå: datetime, dager: int, kurator: bool = True) -> Rad:
         """Oppdaterer status for en hentet Tråd og returnerer raden.
 
-        Besvart utenfra (ikke første gang Tråden sees) køer en Kurator-jobb uten diff; sendte jeg fra tower,
-        finnes jobben allerede. `kurator` False: Kuratoren lærer ikke av kanalen.
+        Besvart (ikke første gang Tråden sees) køer en Kurator-jobb; var det Kladden jeg sendte, får den diffen av
+        `kladd_sendt`. `kurator` False: Kuratoren lærer ikke av kanalen.
         """
         forrige = self.rad(tråd.id)
         status = ny_status(forrige, tråd, nå, dager)
@@ -301,21 +301,6 @@ class Db:
     def lagre_utkast_feil(self, u: Utkast, feil: str, nå: datetime) -> Utkast | None:
         return self._avslutt_utkast(u, nå, FEILET, feil=feil)
 
-    def lagre_redigert(self, u: Utkast, tekst: str, nå: datetime) -> Utkast:
-        """Min redigering av en versjon, uansett status (ny Melding under redigering skal aldri overskrive den)."""
-        with self.con:
-            self.con.execute("UPDATE utkast SET redigert = ?, feil = NULL, endret = ? WHERE trad = ? AND versjon = ?",
-                             (tekst, nå.isoformat(), u.tråd_id, u.versjon))
-        return self._versjon(u)
-
-    def marker_sendt(self, u: Utkast, nå: datetime) -> Utkast:
-        """`u` → sendt; andre åpne versjoner av Tråden forkastes."""
-        with self.con:
-            self.con.execute("UPDATE utkast SET status = ?, feil = NULL, endret = ? WHERE trad = ? AND versjon = ?",
-                             (SENDT, nå.isoformat(), u.tråd_id, u.versjon))
-            self._forkast(u.tråd_id, nå)
-        return self._versjon(u)
-
     # Kladder i Outlook
 
     def med_kladd(self, kanal: str) -> list[Utkast]:
@@ -360,13 +345,6 @@ class Db:
                 (tekst, u.versjon, nå.isoformat(), u.tråd_id, VENTER))
         return self._versjon(u)
 
-    def lagre_sendefeil(self, u: Utkast, feil: str, nå: datetime) -> Utkast:
-        """Sending feilet: status står (klart), feilteksten vises. Aldri auto-retry."""
-        with self.con:
-            self.con.execute("UPDATE utkast SET feil = ?, endret = ? WHERE trad = ? AND versjon = ?",
-                             (feil, nå.isoformat(), u.tråd_id, u.versjon))
-        return self._versjon(u)
-
     def _versjon(self, u: Utkast) -> Utkast:
         return _utkast(self.con.execute(f"SELECT {U_KOLONNER} FROM utkast WHERE trad = ? AND versjon = ?",
                                         (u.tråd_id, u.versjon)).fetchone())
@@ -407,12 +385,6 @@ class Db:
             self.con.execute("INSERT INTO kjoring (tid, dato, jobb, trad, usd, feil) VALUES (?, ?, ?, ?, ?, ?)",
                              (nå.isoformat(), nå.astimezone().date().isoformat(), jobb, tråd_id, usd, feil))
 
-    def kost(self, nå: datetime) -> float:
-        """Estimert agentkost i dag (lokal dato)."""
-        r = self.con.execute("SELECT SUM(usd) FROM kjoring WHERE dato = ?",
-                             (nå.astimezone().date().isoformat(),)).fetchone()
-        return r[0] or 0.0
-
     # Fleet (se `innboks`)
 
     def lagre_aktive(self, kanaler: set[str], rader: list[tuple]) -> None:
@@ -425,6 +397,10 @@ class Db:
         with self.con:
             self.con.execute("INSERT OR REPLACE INTO puls VALUES (1, ?, ?)",
                              (nå.isoformat(), json.dumps(feil, ensure_ascii=False)))
+
+    def slutt_puls(self) -> None:
+        with self.con:
+            self.con.execute("DELETE FROM puls")
 
     def bestillinger(self) -> list[tuple[int, str, str, str, str]]:
         """(id, tråd, melding, handling, arg) som venter, eldste først."""
@@ -446,11 +422,6 @@ class Db:
             "INSERT OR IGNORE INTO kurator (trad, svar_pa, sendt, sendt_versjon, fra_versjon, til_versjon, status, "
             "opprettet, endret) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (tråd_id, svar_på, sendt, versjon, fra, max(til, fra), VENTER, nå.isoformat(), nå.isoformat()))
-
-    def kurator_etter_sending(self, u: Utkast, svar_på: str, nå: datetime) -> None:
-        """Køer Kuratoren for en sendt versjon. `svar_på` er siste Melding jeg hadde sett da jeg sendte."""
-        with self.con:
-            self._ny_kurator(u.tråd_id, svar_på, u.gjeldende, u.versjon, nå)
 
     def kurator_jobber(self, *status: str) -> list[KuratorJobb]:
         return [KuratorJobb(*r) for r in self.con.execute(

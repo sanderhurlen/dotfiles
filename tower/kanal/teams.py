@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 
 from tower.kanal import Melding, Person, Tråd
@@ -141,35 +140,3 @@ class TeamsKanal:
         chat = self._chatter.get(tråd_id) or {}
         andre = [p.adresse for p in _medlemmer(chat).values() if not _er_meg(p, self.meg)]
         return andre[0] if chat.get("chatType") == "oneOnOne" and len(andre) == 1 and "@" in andre[0] else None
-
-    async def svar(self, tråd_id: str, tekst: str) -> None:
-        await asyncio.to_thread(self._svar, tråd_id, tekst)
-
-    def _svar(self, tråd_id: str, tekst: str) -> None:
-        if self.graph:
-            raise RuntimeError("ekte Teams sendes aldri fra tower, kopier utkastet")
-        if tråd_id not in self._filer:
-            raise KeyError(f"ukjent Tråd: {tråd_id}")
-        chat = self._chatter[tråd_id]
-        body = {"contentType": "text", "content": tekst}
-        self.transport.skriv_outbox(NAVN, tråd_id, {
-            "method": "POST",
-            "path": f"/chats/{chat['id']}/messages",
-            "body": {"body": body},
-        })
-        # Mock-siden av Graph: den opprettede chatMessage havner i chatten.
-        bruker = next((b for b, p in _medlemmer(chat).items() if _er_meg(p, self.meg)), self.meg.adresse)
-        nå = datetime.now(timezone.utc)
-        tid = nå.strftime("%Y-%m-%dT%H:%M:%S.") + f"{nå.microsecond // 1000:03d}Z"
-        self.transport.legg_til(self._filer[tråd_id], "value", {
-            "id": str(int(nå.timestamp() * 1000)),
-            "chatId": chat["id"],
-            "messageType": "message",
-            "createdDateTime": tid,
-            "lastModifiedDateTime": tid,
-            "from": {"application": None, "device": None,
-                     "user": {"id": bruker, "displayName": self.meg.navn, "userIdentityType": "aadUser"}},
-            "body": body,
-            "importance": "normal",
-            "mentions": [],
-        })
