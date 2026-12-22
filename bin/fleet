@@ -777,6 +777,36 @@ def sids(raw):
     return by_sid, newest
 
 
+def checkout_keys(cwd, mine_):
+    """Row keys of what a checkout is for: the PR of a fleet PR worktree, else the work item in the folder's or
+    branch's name (as the wi-lenke mod reads it) and my PR (Mine) from that branch."""
+    r = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"],
+                       capture_output=True, text=True) if os.path.isdir(cwd) else None
+    if not r or r.returncode:
+        return set()
+    top, branch = r.stdout.splitlines()[:2]
+    name = os.path.basename(top)
+    if m := PR_TREE.search(name):
+        return {f"fleet-pr-{next(g for g in m.groups() if g)}"}
+    ids = TREE_ID.findall(name) or ([] if re.match(r"release|hotfix|v\d", branch) else TREE_ID.findall(branch))
+    clone = os.path.basename(top.split("/.claude/worktrees/")[0]).lower()
+    return {f"fleet-wi-{i}" for i in ids[:1]} \
+        | {m.key for m in mine_ if m.source == branch and m.repo.lower() == clone}
+
+
+def links(raw, mine_):
+    """{session name: keys of the rows it's about}: a fleet agent's by its name, any other session's by its
+    checkout. The newest session wins a shared name."""
+    out = {}
+    for a in sorted(raw, key=lambda a: a.get("startedAt", 0)):
+        n = a.get("name") or ""
+        if n.startswith("fleet-"):
+            out[n] = {owner(n), f"fleet-orphan-{a.get('id')}"} - {None}
+        elif n and a.get("pid"):
+            out[n] = checkout_keys(a.get("cwd") or "", mine_)
+    return out
+
+
 # ── agent events (hooks) ────────────────────────────────────────────────────
 
 NEEDS = ("permission_prompt", "agent_needs_input", "elicitation_dialog", "elicitation_url_dialog")  # Notification kinds that wait on me
@@ -880,6 +910,7 @@ class Snapshot:
         self.quiet = {}  # {agent name: seconds since its transcript changed}
         self.sids, self.newest = {}, {}  # see sids()
         self.ids = {}  # {agent name: short id}, see short_ids()
+        self.links = {}  # {session name: keys of the rows it's about}, see links()
         self.events = {}  # {agent name: newest hook event of its newest session}, set by the TUI
         self.orphans = []  # Orphan
         self.cleanup = []  # Cleanup: worktrees of Done items fleet couldn't safely remove
@@ -922,6 +953,7 @@ def snapshot(everyone, clean=False):
     for w in flat:
         w.prs = by_pr.get(w.id, [])
     s.orphans = orphans(raw, {x.key for x in flat + others + s.mine + s.groups})
+    s.links = links(raw, s.mine)
     s.proposals = [Proposal(k, p) for k, p in wp.proposals()]
     ts_ = trees()
     by_id = {}
@@ -3353,6 +3385,50 @@ def split_agents_pane():
             f.write(pane + "\n")
 
 
+TITLES = """
+tell application "Ghostty"
+  set out to ""
+  repeat with w in windows
+    repeat with x in terminals of selected tab of w
+      set out to out & (name of x) & linefeed
+    end repeat
+  end repeat
+  return out
+end tell
+"""
+
+
+def titles():
+    """The titles of the terminals on screen in Ghostty (each window's selected tab). A Claude session's is its
+    name, also when it's opened inside `claude agents`; the agent view itself is «claude agents»."""
+    try:
+        r = subprocess.run(["osascript", "-e", TITLES], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [l for l in r.stdout.splitlines() if l.strip()]
+
+
+def open_rows(snap, titles_, rows):
+    """Keys of the rows the sessions on screen are about. One that isn't shown gives what hides it: the
+    map/spec or iteration it's folded in, or the PR list's header when it's on the other side."""
+    want = set()
+    for t in titles_:
+        t = t.strip()
+        for n in (t, re.sub(r"^[^\w#]+\s+", "", t)):  # «◑ name»: a status sign first
+            if n in snap.links:
+                want |= snap.links[n]
+                break
+    shown = {x.key for x in rows}
+    out = want & shown
+    for key in want - shown:
+        w = next((w for w in snap.items if key == w.key or any(t.key == key for t in w.children)), None)
+        if w:
+            out.add(w.key if w.key in shown else getattr(w.iteration, "key", None))
+        elif any(r.key == key for r in snap.prs):
+            out.add(REVIEW_HEADER.key)
+    return out & shown
+
+
 def keep_awake():
     """Keep the Mac from idle-sleeping while fleet runs, so agents keep working; the display
     may still sleep and the screensaver start. caffeinate exits with fleet (-w)."""
@@ -3369,13 +3445,14 @@ def tui(scr, a, engine):
     curses.use_default_colors()
     rich = curses.COLORS >= 256
     SEL = 236  # selected row's background on 256-colour terminals; reverse video elsewhere
+    OPEN = 23  # background of the rows whose session is open on screen; only the ▌ elsewhere
     pairs = {}
 
-    def look(tone, sel=False):
-        """curses attr for a tone, on the selected row's background when sel."""
+    def look(tone, sel=False, opened=False):
+        """curses attr for a tone, on the selected row's background when sel, on OPEN when opened."""
         fg, bg, at = TONES.get(tone, (None, None, ""))
         f = fg[0 if rich else 1] if fg else -1
-        b = bg[0 if rich else 1] if bg else (SEL if sel and rich else -1)
+        b = bg[0 if rich else 1] if bg else (OPEN if opened and rich else SEL if sel and rich else -1)
         if (f, b) not in pairs:
             n = len(pairs) + 1
             if n >= curses.COLOR_PAIRS:
@@ -3468,6 +3545,16 @@ def tui(scr, a, engine):
             wake.clear()
 
     threading.Thread(target=loader, daemon=True).start()
+    on_screen = []  # titles(), read every second
+
+    def watcher():
+        nonlocal on_screen
+        while True:
+            on_screen = titles()
+            time.sleep(1)
+
+    if os.environ.get("TERM_PROGRAM") == "ghostty":
+        threading.Thread(target=watcher, daemon=True).start()
     scr.timeout(400)  # the title is animated, slowly
 
     def act(fn):
@@ -3560,12 +3647,14 @@ def tui(scr, a, engine):
         top = min(max(top, at - body + 1), at)
         if sel == 0:
             top = 0
+        opened = open_rows(s, on_screen, rows) if tab != "tower" else set()
         frame = SPIN[int(time.time() * 2) % len(SPIN)]
         for y, (parts, it) in enumerate(ls[top:top + body]):
             x, row = 1, y + 1
             hl = it is not None and it is cur
-            if hl:
-                put(row, 0, "▌", 1, look("cyan") | curses.A_BOLD)
+            op = it is not None and it.key in opened
+            if hl or op:
+                put(row, 0, "▌", 1, look("cyan" if hl else "green") | curses.A_BOLD)
             for txt, t in flexed(parts, w - 2):
                 if x >= w - 1:
                     break
@@ -3573,10 +3662,10 @@ def tui(scr, a, engine):
                     txt = "─" * (w - 1 - x)
                 elif t == "run":
                     txt = txt.replace("▶", frame, 1)
-                put(row, x, txt, w - 1 - x, look(t, hl) | (curses.A_BOLD if hl and t in (None, "flex") else 0))
+                put(row, x, txt, w - 1 - x, look(t, hl, op) | (curses.A_BOLD if hl and t in (None, "flex") else 0))
                 x += len(txt)
-            if hl and x < w - 1:
-                put(row, x, " " * (w - 1 - x), w - 1 - x, look(None, True))
+            if (hl or op) and x < w - 1:
+                put(row, x, " " * (w - 1 - x), w - 1 - x, look(None, hl, op))
         if pop:
             title_, opts = pop
             bw = min(w - 2, max([len(title_) + 4] + [len(l) + 8 for _, l, _, _ in opts]))
@@ -4014,6 +4103,10 @@ GUIDE = """\
                fjernes av seg selv når transkriptet har stått urørt {grace} t (se OPPRYDDING);
                resten manuelt: enter → x, eller `fleet prune`. Står under «Foreldreløst»,
                med worktreet agenten jobber i innrykket rett under.
+
+  Grønn linje  økta jeg har åpen på skjermen (i `claude agents` eller en egen terminal) gjelder denne raden (Ghostty).
+               fleet-agenter kjennes på navnet, andre økter på id-en i mappa/branchen eller min PR fra branchen.
+               Er raden foldet inn, er kartet/iterasjonen grønn; er PR-en på den andre siden, er overskriften det.
 
 {b}KOMMANDOER{r}
 
