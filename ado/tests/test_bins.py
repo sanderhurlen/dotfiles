@@ -769,3 +769,47 @@ def test_fleet_enter_shows_every_action_with_the_rows_agent_on_top(monkeypatch):
         opts[0][2]()
         assert started.pop() is x
     assert fleet.row_menu(review, pilot, {"fleet-pr-7-review": "done"})[1][0][3]  # one is there already: asks first
+
+
+def test_fleet_autopilot_waits_for_the_rest_of_a_group(tmp_path, monkeypatch):
+    """A new PR waits group_minutes, each PR that joins restarts it, and a late one gets the group reviewed again."""
+    import time
+    from ado import load
+    fleet = load("fleet")
+    monkeypatch.setattr(fleet.wr, "A", lambda: type("A", (), {"org": "https://x", "project": "Demo"})())
+    monkeypatch.setattr(fleet.wf, "fetch", lambda ids: None)
+    monkeypatch.setattr(fleet.wf, "get", lambda i: type("I", (), {"id": i, "title": "t", "url": "u", "project": "Demo"})())
+    monkeypatch.setattr(fleet, "pushed_since", lambda r: None)
+    pilot, started = stalled_pilot(fleet, tmp_path, monkeypatch, {})
+    clock = [time.time()]
+    monkeypatch.setattr(fleet.time, "time", lambda: clock[0])
+    pilot.until = clock[0] + 10 ** 6
+
+    def tick(after, *ids, agents=None):
+        clock[0] += after
+        rs = [fleet.Review(dict(pr(i), reviewers=[{"id": "me-id", "vote": 0}]), "me-id") for i in ids]
+        for r in rs:
+            r.items = {9}
+        s = fleet.Snapshot(at=clock[0], prs=rs, agents_=agents or {})
+        s.groups = fleet.groups(rs)
+        started.clear()
+        pilot.tick(s)
+        return [k for _, k in started], s.auto
+
+    assert tick(0, 1) == ([], {"fleet-pr-1": ("⏳ venter på flere PRer", "dim")})
+    assert tick(170, 1, 2)[0] == []  # the second PR: a group now, waiting anew
+    assert tick(170, 1, 2)[0] == []
+    assert tick(20, 1, 2)[0] == ["fleet-wi-9"]
+    assert tick(600, 1, 2) == ([], {})
+    assert tick(0, 1, 2, 3)[0] == []
+    assert tick(200, 1, 2, 3)[0] == ["fleet-wi-9"]  # a late one: again, not «ga opp»
+    assert tick(600, 1, 3) == ([], {})  # it shrank: nothing new to review
+
+    (tmp_path / "autopilot.json").write_text("{}")
+    assert tick(0, 1)[0] == []
+    assert tick(200, 1)[0] == ["fleet-pr-1"]  # alone after the wait
+    at_work = {"fleet-pr-1-review": "working"}
+    tick(600, 1, 2, agents=at_work)
+    got, chips = tick(200, 1, 2, agents=at_work)
+    assert got == [] and "!1" in chips["fleet-wi-9"][0]  # both would write !1's draft
+    assert tick(15, 1, 2, agents={"fleet-pr-1-review": "done"})[0] == ["fleet-wi-9"]

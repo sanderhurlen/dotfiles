@@ -1841,7 +1841,7 @@ def short(path):
 CONFIG = os.path.expanduser(os.environ.get("FLEET_CONFIG", "~/.config/fleet/config.toml"))
 DEFAULTS = {"autopilot": {"enabled": True, "triggers": ["review", "rereview", "build", "expired", "conflict", "comments", "triage"], "max_parallel": 2,
                           "backlog_hours": 24, "max_fix_attempts": 2, "hours": "07-17", "weekdays": "mon-fri",
-                          "blocked_minutes": 30, "stuck_minutes": 60},
+                          "blocked_minutes": 30, "stuck_minutes": 60, "group_minutes": 3},
             "notify": {"start": True, "done": True, "blocked": True, "sound": False}}
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 BUSY = ("running", "working", "blocked")  # agent states that hold one of autopilot's slots
@@ -2066,6 +2066,13 @@ class Pilot:
             return None
         return "; ".join(why), f"{x.key}@{'+'.join(fp)}", max(at, default=None)
 
+    def solo(self, s, g):
+        """The group's PRs whose own review agent is still at work, from before the group formed: it writes
+        the same draft as the group's agent would."""
+        def working(n):
+            return n in self.pending or s.agents.get(n) in ("running", "working") and self.holds(s.agents[n], s.quiet.get(n))
+        return [r for r in g.prs if any(working(f"{r.key}-{role}") for role in ("review", "rereview"))]
+
     def holds(self, st, idle):
         """Whether an agent holds a slot (idle: seconds since its transcript changed). One blocked longer
         than blocked_minutes is a finished turn waiting on me; one working longer than stuck_minutes
@@ -2141,6 +2148,12 @@ class Pilot:
                 # the fix is a copy of the go session (plan()), which can't be made while it's at work: not an attempt
                 chips[x.key] = ("⏳ venter på go", "dim")
                 continue
+            first = isinstance(x, (Review, Group)) and why != REREVIEW
+            if first and isinstance(x, Group):
+                had = {i for q in done if q.startswith("review-") for i in q.split("-")[1:]}
+                if {str(r.id) for r in x.prs} <= had:
+                    continue  # it only shrank: the rest were in an earlier round
+                tries = []  # a PR joined after the last round: review the group again, that's not giving up
             when = (at or datetime.datetime.fromtimestamp(seen, datetime.timezone.utc)).astimezone()
             # an agent I started myself and touched after this happened has it in hand; one I left before it doesn't
             if agent and not tries and now - s.quiet.get(name, 0) >= when.timestamp():
@@ -2163,6 +2176,14 @@ class Pilot:
                 continue
             if work_age(when, local, days) > self.c["backlog_hours"]:
                 chips[x.key] = ("💤 for gammel · enter → n", "dim")
+                continue
+            # PRs for one item come a minute apart; a group's fingerprint has its PRs, so each new one restarts the wait
+            if first and self.on and now - seen < self.c["group_minutes"] * 60:
+                chips[x.key] = ("⏳ venter på flere PRer", "dim")
+                continue
+            solo = self.solo(s, x) if isinstance(x, Group) else []
+            if solo and self.on:
+                chips[x.key] = (f"⏳ venter på review av {', '.join(f'!{r.id}' for r in solo)}", "dim")
                 continue
             due.append((isinstance(x, (Review, Group)), when, x, why, fp))
         due.sort(key=lambda d: d[:2])  # fixes first, oldest first
@@ -4464,7 +4485,10 @@ GUIDE = """\
   Starter agenter selv:
     ny PR der jeg er reviewer (ikke stemt) → fleet-pr-<id>-review: /review-pr (/code-review) i worktree fleet-pr-<id>-review
                     på kildebranchen, target som fast punkt. Uten lokal klone: forklar PR-en.
-                    Poster ingenting i ADO. Én gang per PR.
+                    Poster ingenting i ADO. Én gang per PR. Venter {group} min først («⏳ venter på flere PRer»), så
+                    PRer på samme work item rekker å bli én gruppe (fleet-wi-<id>-review); hver ny PR i gruppa
+                    starter ventingen på nytt. Kommer en PR til etter at gruppa er reviewet, reviewes gruppa igjen.
+                    enter → n starter med en gang.
     min PR får rødt bygg / konflikt → fleet-pr-<id>-fix: merger target inn, fikser, pusher. Ingen
                     force-push, svarer ikke i tråder. Én gang per commit, maks {tries} forsøk, så «⛔ ga opp».
     min PR får kommentar (aktiv tråd der siste ord ikke er mitt; trigger «comments») → samme fix-agent:
@@ -4538,7 +4562,7 @@ def pilot_help():
     c = config()[0]["autopilot"]
     return dict(tries=c["max_fix_attempts"], backlog=c["backlog_hours"], hours=c["hours"],
                 days=c["weekdays"], par=c["max_parallel"], blocked=c["blocked_minutes"],
-                stuck=c["stuck_minutes"])
+                stuck=c["stuck_minutes"], group=c["group_minutes"])
 
 
 # ── cli ─────────────────────────────────────────────────────────────────────
