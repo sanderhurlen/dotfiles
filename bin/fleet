@@ -77,6 +77,7 @@ OLD = 45  # days: a work item assigned to me longer than this loses me as assign
 REFRESH = 15  # seconds between data refreshes
 SKIP = "--dangerously-skip-permissions"  # every agent fleet starts, and every one dispatched from agent view
 WRITE = 15    # seconds between state file writes
+RECEIPT = 5   # seconds the bottom line shows how what I did went, before the keys are back
 OUT = os.path.expanduser(os.environ.get("FLEET_OUT", "~/.cache/fleet"))
 RELEASED = os.path.join(OUT, "released.json")  # {id: unix time fleet unassigned me}
 ROOTS = [os.path.expanduser(p) for p in os.environ.get("FLEET_ROOTS", "~/visense").split(":") if p]
@@ -915,7 +916,7 @@ class Snapshot:
         self.orphans = []  # Orphan
         self.cleanup = []  # Cleanup: worktrees of Done items fleet couldn't safely remove
         self.cleaned = []  # result lines of what this refresh removed
-        self.auto, self.autohead, self.news = {}, "", []  # autopilot: {key: chip}, header text, result lines
+        self.auto, self.autohead, self.news = {}, "", []  # autopilot: {key: chip}, header text, failures no row shows
         self.merged = []  # Mine: my PRs that completed since the last snapshot
         self.proposals = []  # Proposal: `wp upkeep`'s, waiting for me to accept or skip
 
@@ -2063,9 +2064,9 @@ class Pilot:
                 # an expired build needs no agent, just running again; once per 10 min, so a failing call doesn't spin
                 st["requeued"][x.key] = now
                 try:
-                    s.news.append("🤖 " + wr.requeue(x.pr))
+                    wr.requeue(x.pr)
                 except RuntimeError as e:
-                    s.news.append(f"🤖 !{x.id}: bygget kunne ikke køes på nytt: {e}")
+                    s.news.append(f"✗ !{x.id}: bygget kunne ikke køes på nytt: {e}")
             t = self.trigger(x)
             if not t:
                 continue
@@ -2098,7 +2099,6 @@ class Pilot:
                 chips[x.key] = (" ⛔ ga opp ", "b-bad")
                 if x.key not in st["gaveup"]:
                     st["gaveup"].append(x.key)
-                    s.news.append(f"🤖 ga opp {x.key} etter {len(tries)} forsøk: {why}")
                     if self.cfg["notify"]["start"] or self.cfg["notify"]["done"]:
                         notify_one(f"🤖 ga opp {x.key}", f"!{x.id} {x.title} — {why}")
                 continue
@@ -2116,8 +2116,7 @@ class Pilot:
                 self.queue.append(x.key)
                 chips[x.key] = (f"⏳ venter til {self.opens()}" if not self.open_() else "⏳ i kø", "dim")
                 continue
-            line = self.start(x, st, why, fp)
-            s.news.append(line)
+            self.start(x, st, why, fp)
             if x.key in st["failed"]:
                 chips[x.key] = (f"🤖 feilet: {st['failed'][x.key]}", "red")
             free -= 0 if x.key in st["failed"] else 1
@@ -2146,10 +2145,8 @@ class Pilot:
             r = wi.triage_record(w.id)
             if p.returncode or not r:
                 st["failed"][k] = (err[-1] if err else f"wi exited {p.returncode}")[:60]
-                s.news.append(f"🧭 #{w.id} triage feilet: {st['failed'][k]}")
                 continue
             route, summary = r["proposal"]["route"], r["proposal"]["summary"]
-            s.news.append(f"🧭 #{w.id} triagert: {route} — {summary[:60]}")
             if self.cfg["notify"]["start"]:
                 notify_one(f"🧭 #{w.id} triagert: {ROUTE[route][0]}", f"{w.title} — {summary}")
         for k, w in work.items():
@@ -2537,9 +2534,11 @@ def sprint_menu(w):
 def menu(x, pilot=None, agents_=None):
     """(title, [(key, label, action | submenu-builder, confirm?)]) for the row's `m` menu.
     An action returns its result line; a builder (marked by confirm "sub") returns a menu."""
-    if isinstance(x, Cleanup):  # cleanup I do by hand asks nothing: choosing it is the decision
+    if isinstance(x, Cleanup):  # always here for a reason: force can lose changes, so it asks and says why
         return (f"#{x.id} {os.path.basename(x.tree.path)}", [
-            ("f", "rydd likevel (force)", lambda: remove(x, sessions(), force=True), False),
+            ("f", "rydd likevel (force)", lambda: remove(x, sessions(), force=True),
+             f"rydd {os.path.basename(x.tree.path)} likevel, det som ikke er lagret går tapt"
+             f"{' (' + ', '.join(x.reasons) + ')' if x.reasons else ''}?"),
             ("v", "VS Code i worktreet", lambda: open_code(x.tree.main, x.tree.path), False),
             *([("o", "åpne work item", lambda: subprocess.run(["open", x.url]) and "", False)] if x.url else [])])
     if isinstance(x, Proposal):
@@ -3552,6 +3551,8 @@ def tui(scr, a, engine):
     pilot = Pilot(on=not a.no_autopilot)
     if pilot.error:
         msg, err = pilot.error, True
+    said, said_at = "", 0.0  # the msg on the line and since when: a receipt goes after RECEIPT s, a failure at a key
+    told = set()  # failures that came by themselves and have been shown
 
     def switch(to):
         nonlocal tab, key, sel, top
@@ -3598,6 +3599,7 @@ def tui(scr, a, engine):
         inn_at = 0.0  # an order to tower shows on the row at once
         try:
             msg = fn() or ""
+            err = msg.startswith("✗")
         except RuntimeError as e:
             msg, err = str(e), True
         wake.set()
@@ -3624,7 +3626,6 @@ def tui(scr, a, engine):
                 what, text = note
                 if not a.quiet and pilot.cfg["notify"]["done" if e["ev"] == "Stop" else "blocked"]:
                     notify_event(s, name, what, text)
-                msg = f"{'✓' if e['ev'] == 'Stop' else '⏸'} {name} {what}" + (f": {text[:100]}" if text else "")
         pend = later
         s.events = {n: ev.last[sid] for n, sid in s.newest.items() if sid in ev.last}
         if s.at and s.agents is not seen:
@@ -3632,19 +3633,18 @@ def tui(scr, a, engine):
             done_ = [n for n in finished(seen, s.agents) if n not in hooked]
             if done_ and not a.quiet and pilot.cfg["notify"]["done"]:
                 notify(s, done_, "er ferdig")
-            names = stuck(seen, s.agents)
-            if names:
-                polled = [n for n in names if n not in hooked]
-                if polled and not a.quiet and pilot.cfg["notify"]["blocked"]:
-                    notify(s, polled, "venter på deg")
-                msg = f"⏸ venter på deg: {', '.join(names)}"
+            polled = [n for n in stuck(seen, s.agents) if n not in hooked]
+            if polled and not a.quiet and pilot.cfg["notify"]["blocked"]:
+                notify(s, polled, "venter på deg")
             if s.merged:
                 confetti()
                 for m in s.merged:
                     notify_one(f"🎉 !{m.id} merget", m.title)
-                msg = "🎉 merget: " + ", ".join(f"!{m.id}" for m in s.merged)
-            if s.cleaned or s.news:
-                msg = " · ".join(s.news + s.cleaned)
+            # the bottom line is for the keys: what happens by itself is on the row and in the notification, so only a
+            # failure takes it, and once — cleanup retries at every refresh
+            if bad := [l for l in s.news + s.cleaned if l.startswith("✗") and l not in told]:
+                told.update(bad)
+                msg, err = " · ".join(bad), True
             seen = s.agents
         if time.time() - inn_at >= 1:
             inn_at = time.time()
@@ -3674,6 +3674,10 @@ def tui(scr, a, engine):
         h, w = scr.getmaxyx()
         scr.erase()
         now = time.time()
+        if msg != said:
+            said, said_at = msg, now
+        elif msg and not err and now - said_at >= RECEIPT:
+            msg = said = ""
         if s.at != fresh_at:
             fresh_at, fresh = s.at, now
         if loading or now - fresh < ANIM:
@@ -3754,14 +3758,14 @@ def tui(scr, a, engine):
             continue
         k = scr.getch()
         if k != -1:
-            msg, err = "", False
+            msg, err, said = "", False, ""
         if ask:
             if k == -1:
                 continue
-            _, fn = ask
-            ask = None
-            if k in (ord("y"), ord("Y")):
-                act(fn)
+            if k in (ord("y"), ord("Y"), ord("n"), ord("N")):  # any other key: the question stays
+                (_, fn), ask = ask, None
+                if k in (ord("y"), ord("Y")):
+                    act(fn)
             continue
         if pop:
             if k == -1:
@@ -4179,7 +4183,7 @@ GUIDE = """\
   fleet clean --force <wt>  fjern likevel (ulagrede endringer går tapt; branchen beholdes)
   fleet help                denne teksten
 
-{b}TASTER{r}
+{b}TASTER{r}  {d}(nederste linje; svaret på det jeg gjorde står der i 5 s, en feil til neste tast){r}
   ↑↓ / j k  flytt · enter valg for raden · o åpne i nettleser · a mine/alle PRer · ←/→ i PR-lista: PRer å reviewe/reviewa · r oppdater · q avslutt
   ?         denne teksten (q tilbake)
   A         autopilot: a slå av/på · u tillat utenfor arbeidstid i 1 t (a gjelder økta)
@@ -4205,7 +4209,7 @@ GUIDE = """\
               pipeline-varsel  forslag fra `wp upkeep` (launchd kl 11) — ingenting er opprettet ennå:
                          f fiks nå (agent per repo, uten work item) · w via work item (Issue + Task og agent per repo) ·
                          x avvis (foreslås ikke igjen) · o åpne run
-            complete og abandon spør y/n først; rydding (x, f) gjør det med en gang. esc lukker.
+            complete, abandon og «rydd likevel» (f) spør først, bare y/n svarer; x på en agent gjør det med en gang. esc lukker menyen.
   v         VS Code i itemets worktree (⎇ på linja). Kopierer .env* fra hovedtreet dit
             worktreet har mappa men ikke fila — eksisterende filer røres ikke.
             Worktree hører til itemet når mappe- eller branchnavnet har id-en: fleet-<id>,
@@ -4294,7 +4298,7 @@ GUIDE = """\
   på remote eller PR-en fullført) — {d}-d{r} sletter dem etter [y/N]. Brancher med commits bare her beholdes.
   Foreldreløse agenter som er ferdige (done/failed) fjernes også ({d}claude rm{r}) når PR-en er borte
   eller work itemet er Done, og transkriptet har stått urørt {grace} t. Kjørende og ⏸ røres ikke.
-  Det som står i veien listes under «Foreldreløst» med grunnen; enter → f rydd likevel.
+  Det som står i veien listes under «Foreldreløst» med grunnen; enter → f rydd likevel (spør først).
 
 {b}FOR CLAUDE{r}
   Lista skrives hvert {write}. sekund til
