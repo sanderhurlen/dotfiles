@@ -301,8 +301,8 @@ def test_fleet_autopilot_takes_over_from_a_manual_agent_left_before_the_event(tm
 
 
 def test_fleet_go_session_that_made_my_pr_fixes_it(tmp_path, monkeypatch):
-    """A PR made by a work item's go session is fixed by resuming that session, in its checkout,
-    while it stands on the source branch; autopilot waits while it still works."""
+    """A PR made by a work item's go session is fixed by a copy of that session with its own name, in its
+    checkout, while it stands on the source branch; autopilot waits while it still works."""
     import subprocess
     import time
     from ado import load
@@ -324,13 +324,17 @@ def test_fleet_go_session_that_made_my_pr_fixes_it(tmp_path, monkeypatch):
     m2.items, m2.source = {9}, "annen-branch"
     assert fleet.go_of(m2, raw) is None  # the checkout moved on: a fix agent of its own
     cwd, cmd = fleet.plan(fleet.Auto(m, "Build feiler"))
-    assert cwd == str(tree) and cmd[cmd.index("--resume") + 1] == "sid9" and "-n" not in cmd
+    assert cwd == str(tree) and cmd[cmd.index("--resume") + 1] == "sid9"
+    assert "--fork-session" in cmd and cmd[cmd.index("-n") + 1].startswith("fleet-pr-7-fix")
     assert cmd[-1].startswith("/fix-pr 7 ")
-    assert fleet.fixer(m) == "fleet-wi-9-go" and ("go", "done") in fleet.owned({"fleet-wi-9-go": "done"}, m)
+    assert ("go", "done") in fleet.owned({"fleet-wi-9-go": "done"}, m)
     pilot, started = stalled_pilot(fleet, tmp_path, monkeypatch, {})
+    m.go.state = "working"
     s = fleet.Snapshot(at=now, mine_=[m], agents_={"fleet-wi-9-go": "working"})
     pilot.tick(s)
-    assert started == []  # the go session still works on the branch
+    assert started == [] and "go" in s.auto["fleet-pr-7"][0]  # the go session still works on the branch
+    assert not pilot.load()["started"] and not pilot.load()["failed"]  # waiting isn't an attempt
+    m.go.state = "done"
     s = fleet.Snapshot(at=now, mine_=[m], agents_={"fleet-wi-9-go": "done"})
     s.quiet = {"fleet-wi-9-go": 3600}
     pilot.tick(s)

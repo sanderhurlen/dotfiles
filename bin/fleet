@@ -1965,6 +1965,10 @@ class Pilot:
             done = set().union(*map(fp_parts, tries))
             if x.key in st["muted"] or fp_parts(fp) <= done or agent in BUSY or name in self.pending:
                 continue
+            if isinstance(x, Mine) and getattr(x, "go", None) and x.go.state in BUSY:
+                # the fix is a copy of the go session (plan()), which can't be made while it's at work: not an attempt
+                chips[x.key] = ("⏳ venter på go", "dim")
+                continue
             when = (at or datetime.datetime.fromtimestamp(seen, datetime.timezone.utc)).astimezone()
             # an agent I started myself and touched after this happened has it in hand; one I left before it doesn't
             if agent and not tries and now - s.quiet.get(name, 0) >= when.timestamp():
