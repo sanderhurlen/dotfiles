@@ -37,7 +37,7 @@
 # default ~/visense), else in the first root. Named for what they work on and their role:
 # fleet-wi-<id>-<role> / fleet-pr-<id>-<role> (fleet-pr-7012-fix, fleet-pr-6966-review), so every
 # agent on a PR or work item shows on its row and goes when it does.
-# Two tabs (tab key): «fleet», the list, and «tower», what waits for me — mail and Teams, PR drafts, agents. Mail and Teams text is never written to screen.txt/state.json, only counts.
+# Two tabs (tab key): «fleet», the list, and «tower», what waits for me — mail and Teams, PR drafts. Mail and Teams text is never written to screen.txt/state.json, only counts.
 # TUI: ? what fleet does · ↑↓/jk move · enter (or m) actions for the row, starting its agent on top · →/← unfold/fold a map, spec or iteration · o open · a all PRs · ←/→ in the PR list: reviewed PRs · A autopilot · J launchd jobs · r refresh · q quit
 
 import argparse
@@ -705,23 +705,30 @@ def end(o):
     return f"✓ fjernet {o.name} ({o.sid})" + (f" · {out.splitlines()[-1][:80]}" if out else "")
 
 
-def finish_fix(m):
-    """Tidy up after my PR's fix agent once it's done: delete its session (fleet-pr-<id>-fix), its worktree
-    fleet-pr-<id>-fix and the local copy of the source branch there — only when nothing in them is lost
+def finish_fix(id, posted=False):
+    """Tidy up after the fix agent of my PR id once it's done (posted: its draft is posted, so an idle one is
+    done too): delete its session (fleet-pr-<id>-fix), its worktree fleet-pr-<id>-fix and the local copy of the source branch there — only when nothing in them is lost
     (no uncommitted changes, everything pushed). A go session that fixed it stays: it's the work item's.
     Returns a result line; RuntimeError says what's in the way."""
-    raw, name = sessions(), f"{m.key}-fix"
+    raw, name = sessions(), f"fleet-pr-{id}-fix"
     mine_ = [a for a in raw if canon(a.get("name") or "") == name]
-    if busy := [a for a in mine_ if (a.get("state") or a.get("status")) in BUSY]:
+    if busy := [a for a in mine_ if (a.get("state") or a.get("status")) in BUSY
+                and not (posted and a.get("status") != "busy")]:
         raise RuntimeError(f"{name} jobber fortsatt ({busy[-1].get('state')})")
     ts_ = linked()
-    tree = next((t for t in ts_ if t.pr == m.id and t.role == "fix"), None)
+    tree = next((t for t in ts_ if t.pr == id and t.role == "fix"), None)
     if tree:
+        locked, pid = tree.locked, re.search(r"pid (\d+)", tree.locked or "")
+        if posted and pid and int(pid.group(1)) in {a.get("pid") for a in mine_}:
+            tree.locked = ""  # its own session's lock, which goes with it
         reasons, _ = check(tree, ts_, [a for a in raw if canon(a.get("name") or "") != name], grace=0)
+        tree.locked = locked
         if reasons:
             raise RuntimeError(f"{short(tree.path)}: {', '.join(reasons)}")
     done = []
     for a in mine_:
+        if (a.get("state") or a.get("status")) in BUSY:
+            subprocess.run(["claude", "stop", a["id"]], capture_output=True)
         r, out = rm_session(a["id"])
         if r.returncode:
             raise RuntimeError(f"{name}: {out.splitlines()[-1] if out else 'claude rm feilet'}")
@@ -737,8 +744,8 @@ def finish_fix(m):
                 ["git", "-C", tree.main, "branch", "-D", tree.branch], capture_output=True).returncode == 0:
             done.append(f"lokal branch {tree.branch}")
     if not done:
-        raise RuntimeError(f"ingen fix-sesjon eller fix-worktree for !{m.id}")
-    line = f"🧹 !{m.id} fix ferdig → fjernet {', '.join(done)}"
+        raise RuntimeError(f"ingen fix-sesjon eller fix-worktree for !{id}")
+    line = f"🧹 !{id} fix ferdig → fjernet {', '.join(done)}"
     log(line)
     return line
 
@@ -886,6 +893,9 @@ def snapshot(everyone, clean=False):
     """Everything the list shows. clean: also take me off work items I've had over OLD days, and remove
     worktrees of Done items and gone PRs, and stale orphans, where it's safe."""
     raw = sessions()
+    tidied = tidy_posted(raw) if clean else []
+    if tidied:
+        raw = sessions()
     try:
         prs = active()
         items, old = work(free=clean)
@@ -899,7 +909,10 @@ def snapshot(everyone, clean=False):
         s.ids = short_ids(raw)
         others = reviews(prs, True)
     except RuntimeError as e:
-        return Snapshot(at=time.time(), error=str(e))
+        s = Snapshot(at=time.time(), error=str(e))
+        s.cleaned = tidied
+        return s
+    s.cleaned = tidied
     flat = s.items + [t for m in s.items for t in m.children]
     by_pr = {}
     for m in s.mine:
@@ -970,6 +983,71 @@ def settled_agents(raw, ids):
     keys = {f"fleet-pr-{i}" for i in ids}
     return [o for a in raw if (a.get("name") or "").startswith("fleet-") and owner(a["name"]) in keys
             for o in [Orphan(a)] if o.finished and o.idle >= SETTLED]
+
+
+ANSWERS = ("review", "rereview", "fix")  # PR roles that end in a draft I post
+
+
+def posted_after(ids, started):
+    """Whether the draft of every PR in ids is posted, after started (unix time). An older post is a previous round's."""
+    try:
+        ds = [wr.load_draft(i) for i in ids]
+    except RuntimeError:
+        return False
+    return bool(ds) and all(d and d.get("posted") and ts(d["posted"]).timestamp() > started for d in ds)
+
+
+def draft_prs(a):
+    """Ids of the PRs a session writes drafts for: its own, or a group review's (.fleet.json, see group_dir)."""
+    m = NAME.fullmatch(canon(a.get("name") or ""))
+    if not m:
+        return []
+    if m.group(1) == "pr":
+        return [int(m.group(2))] if m.group(3) in ANSWERS else []
+    if m.group(3) not in ("review", "rereview"):
+        return []
+    try:
+        with open(os.path.join(a.get("cwd") or "", ".fleet.json")) as f:
+            return [p["id"] for p in json.load(f)["prs"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def tidy_posted(raw):
+    """Remove the review, re-review and fix agents whose draft I've posted, with their worktree, at once and also
+    when they're ⏸: the answer is in the PR now. One in the middle of a turn (it may be the one posting) goes at
+    the next refresh; a fix with something unpushed stays, and says so. Returns result lines."""
+    def spent(a):
+        ids = draft_prs(a)
+        return (a.get("status") or "idle") == "idle" and posted_after(ids, a.get("startedAt", 0) / 1000)
+
+    out, trees_, fixed = [], None, set()
+    for a in raw:
+        if not spent(a):
+            continue
+        ids = draft_prs(a)
+        if role_of(a["name"]) == "fix":
+            # finish_fix takes every session by that name, so a newer round still at it holds the old one too
+            if ids[0] in fixed or not all(spent(b) for b in raw if canon(b.get("name") or "") == canon(a["name"])):
+                continue
+            fixed.add(ids[0])
+            try:
+                out.append(finish_fix(ids[0], posted=True))
+            except RuntimeError as e:
+                if log(f"✗ {e}"):
+                    out.append(f"✗ {e}")
+            continue
+        trees_ = linked() if trees_ is None else trees_
+        t = next((t for t in trees_ if t.pr in ids and t.role in READS and inside(a.get("cwd", ""), t.path)), None)
+        if t and any(b is not a and inside(b.get("cwd", ""), t.path) for b in raw):
+            t = None  # someone else is in there: only the session goes
+        if t:
+            c = Cleanup(t, [], [], None)
+            c.label = f"!{t.pr} postet"
+            out.append(remove(c, raw, force=True))
+        else:
+            out.append(end_line(Orphan(a)))
+    return out
 
 
 def end_line(o):
@@ -1222,7 +1300,8 @@ _failed = None  # {✗ line: unix time it was last logged}
 
 
 def log(line):
-    """Append to LOG. A failure (✗) already logged the last day isn't repeated: cleanup retries at every refresh."""
+    """Append to LOG. A failure (✗) already logged the last day isn't repeated: cleanup retries at every refresh.
+    Returns whether it was written."""
     global _failed
     if line.startswith("✗"):
         if _failed is None:
@@ -1239,11 +1318,12 @@ def log(line):
             except OSError:
                 pass
         if time.time() - _failed.get(line, 0) < 86400:
-            return
+            return False
         _failed[line] = time.time()
     os.makedirs(OUT, exist_ok=True)
     with open(LOG, "a") as f:
         f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')}  {line}\n")
+    return True
 
 
 def remove(c, raw, force=False):
@@ -2452,7 +2532,7 @@ def menu(x, pilot=None, agents_=None):
     if isinstance(x, Mine):
         return (f"!{x.id} {x.title[:50]}", [
             ("f", "start fix-agent", lambda: launch(x), False),
-            *([("r", "rydd fix-agenten: drep sesjonen, fjern worktreet og den lokale branchen", lambda: finish_fix(x),
+            *([("r", "rydd fix-agenten: drep sesjonen, fjern worktreet og den lokale branchen", lambda: finish_fix(x.id),
                 False)] if (agents_ or {}).get(f"{x.key}-fix", "running") not in BUSY else []),
             ("u", "sett auto-complete", lambda: auto_complete(x), False),
             *([("b", "kjør bygget på nytt (utløpt)", lambda: rebuild(x), False)] if x.pr.expired else []),
@@ -4063,6 +4143,9 @@ GUIDE = """\
   PR-worktrees (fleet-pr-<id>-<rolle>, og gamle fleet-review<id>/fleet-pr<id>) er ferdige når PR-en
   er borte fra lista (completed, abandoned, godkjent av meg), og fjernes likt — men først når agentene
   der har stått urørt {grace} t, så det de fant kan leses.
+  Når jeg har postet utkastet, ryddes review-, re-review- og fix-agenten med en gang, også når den står på ⏸:
+  økta og worktreet, for fix også den lokale branchen. En som er midt i en runde ryddes etterpå, en gruppe når
+  alle PR-ene er postet. En fix med noe som ikke er committet eller pushet blir stående, med beskjed. Go-økta røres ikke.
   Review-PR-er som fortsatt er i lista, men avklart (jeg har postet eller stemt, og ikke noe utkast
   venter — også approve, med eller uten forslag): ferdige agenter og PR-worktrees fjernes et minutt etter at
   de sist jobbet (det de fant står i PR-en nå) — men bare når ingenting

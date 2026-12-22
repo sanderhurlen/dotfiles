@@ -602,6 +602,39 @@ def test_fleet_settled_review_agents_go_a_minute_after_they_last_worked():
     assert [o.sid for o in fleet.settled_agents(raw, {5})] == ["a"]
 
 
+def test_fleet_tidies_the_agent_at_once_when_its_draft_is_posted(tmp_path, monkeypatch):
+    import json
+    from ado import load
+    fleet = load("fleet")
+    at = 1_800_000_000  # when the drafts were posted
+    stamp = __import__("datetime").datetime.fromtimestamp(at, __import__("datetime").timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    drafts = {1: {"posted": stamp}, 2: {"posted": stamp}, 3: {}}
+    monkeypatch.setattr(fleet.wr, "load_draft", drafts.get)
+    monkeypatch.setattr(fleet, "linked", lambda: [])
+    gone = []
+    monkeypatch.setattr(fleet, "end", lambda o: gone.append(o.sid) or "✓")
+    monkeypatch.setattr(fleet, "finish_fix", lambda id, posted=False: gone.append(f"fix {id}") or "🧹")
+    monkeypatch.setattr(fleet, "log", lambda line: True)
+
+    def group(name, *prs):
+        d = tmp_path / name
+        d.mkdir()
+        (d / ".fleet.json").write_text(json.dumps({"prs": [{"id": i} for i in prs]}))
+        return str(d)
+
+    def s(id, name, state="blocked", status="idle", after=-60, cwd="/x"):
+        return {"id": id, "name": name, "state": state, "status": status, "startedAt": (at + after) * 1000, "cwd": cwd}
+    fleet.tidy_posted([
+        s("review", "fleet-pr-1-review"), s("again", "fleet-pr-1-rereview", "done"),
+        s("busy", "fleet-pr-1-review", "working", "busy"),
+        s("newround", "fleet-pr-1-rereview", after=60),  # started after the post: that was the round before
+        s("explain", "fleet-pr-1-explain"), s("unposted", "fleet-pr-3-review"), s("nodraft", "fleet-pr-4-review"),
+        s("fix", "fleet-pr-2-fix"), s("go", "fleet-wi-2-go"),
+        s("fix1", "fleet-pr-1-fix"), s("fix1b", "fleet-pr-1-fix", after=60),  # a newer fix round is at it
+        s("both", "fleet-wi-8-review", cwd=group("a", 1, 2)), s("half", "fleet-wi-9-review", cwd=group("b", 1, 3))])
+    assert gone == ["review", "again", "fix 2", "both"]
+
+
 def test_fleet_finish_fix_removes_session_worktree_and_branch_when_pushed(tmp_path, monkeypatch):
     import os
     import subprocess
@@ -624,10 +657,9 @@ def test_fleet_finish_fix_removes_session_worktree_and_branch_when_pushed(tmp_pa
     monkeypatch.setattr(fleet, "rm_session", lambda sid, discard=False: removed.append(sid) or (
         subprocess.CompletedProcess([], 0), ""))
     monkeypatch.setattr(fleet, "log", lambda line: None)
-    m = type("M", (), {"id": 7, "key": "fleet-pr-7"})()
     monkeypatch.setattr(fleet, "sessions", lambda: [{"id": "s1", "name": "fleet-pr-7-fix", "state": "working"}])
     try:
-        fleet.finish_fix(m)
+        fleet.finish_fix(7)
         assert False, "a working fix agent is left alone"
     except RuntimeError as e:
         assert "jobber" in str(e)
@@ -635,12 +667,25 @@ def test_fleet_finish_fix_removes_session_worktree_and_branch_when_pushed(tmp_pa
     monkeypatch.setattr(fleet, "sessions", lambda: [{"id": "s1", "name": "fleet-pr-7-fix", "state": "done",
                                                      "cwd": str(tree)}])
     try:
-        fleet.finish_fix(m)
+        fleet.finish_fix(7)
         assert False, "uncommitted changes stay"
     except RuntimeError as e:
         assert "ulagrede endringer" in str(e)
     (tree / "wip.txt").unlink()
-    line = fleet.finish_fix(m)
+    # posted: idle but «working», its worktree locked by its own live process
+    g(main, "worktree", "lock", "--reason", f"claude agent (pid {os.getpid()})", str(tree))
+    s1 = {"id": "s1", "name": "fleet-pr-7-fix", "state": "working", "status": "busy", "cwd": str(tree), "pid": os.getpid()}
+    monkeypatch.setattr(fleet, "sessions", lambda: [s1])
+    try:
+        fleet.finish_fix(7, posted=True)
+        assert False, "in the middle of a turn"
+    except RuntimeError as e:
+        assert "jobber" in str(e)
+    s1["status"] = "idle"
+    real, stopped = subprocess.run, []
+    monkeypatch.setattr(fleet.subprocess, "run", lambda cmd, **k: stopped.append(cmd[2]) if cmd[0] == "claude" else real(cmd, **k))
+    line = fleet.finish_fix(7, posted=True)
+    assert stopped == ["s1"]
     assert removed == ["s1"] and not tree.exists() and "lokal branch feat/1-x" in line
 
 
