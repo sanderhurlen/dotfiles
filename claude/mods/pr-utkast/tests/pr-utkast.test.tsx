@@ -149,3 +149,38 @@ test('a fix in the go worktree: found by session name, its answers under the thr
   expect(ran).toContainEqual(['wr', 'draft', '8600', '--skip-reply', '7'])
   expect(ran).toContainEqual(['wr', 'draft', '8600', '--resolve', '7'])
 })
+
+test('while it posts, the row says so and has no buttons; a second post is refused', async ($, on) => {
+  let finish = () => {}
+  const held = new Promise<void>(resolve => { finish = resolve })
+  const ran: string[][] = []
+  on('command.register', () => ({ value: { command: 'x' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/r/core/.claude/worktrees/fleet-pr-8503-review' }))
+  on('fs.read', () => { throw new Error('no manifest') })
+  on('ui.toast', () => ({ value: undefined }) as never)
+  on('process.run', async (_, e) => {
+    ran.push([...e.argv])
+    if (e.argv[1] === 'post') await held
+    const isPost = e.argv[1] === 'post'
+    return { value: { exitCode: isPost ? 1 : 0, stdout: isPost ? '' : JSON.stringify(LINE('approve')), stderr: isPost ? 'ADO svarte ikke' : '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  await $.session.start({ cwd: '/r', surface: 'terminal', isInteractive: true })
+  const POST = { command: 'post', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } } as const
+  const posting = $.command.run(POST)
+  while (!ran.some(a => a[1] === 'post')) await Promise.resolve()
+
+  let ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /⏳/ }))?.text).toBe('⏳ poster …')
+  expect(await ui.find({ type: 'Button', key: 'post-8503' } as never)).toBeUndefined()
+  await ui.unmount()
+  expect((await $.command.run(POST)).text).toBe('!8503 postes allerede')
+
+  finish()
+  expect((await posting).text).toBe('ADO svarte ikke')
+  expect(ran.filter(a => a[1] === 'post').length).toBe(1)
+  ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /⏳/ })).toBeUndefined() // it failed: the buttons are back
+  await ui.press({ key: 'post-8503' })
+  await ui.unmount()
+})

@@ -24,7 +24,7 @@ const ITEMS: Record<string, object> = {
 }
 const MINE = [{ id: 1234, title: 'Annen sak', type: 'Task', state: 'Doing' }]
 
-type World = { opened: string[]; lookups: string[]; clock: number }
+type World = { opened: string[]; lookups: string[]; clock: number; held?: Promise<void> }
 
 // a checkout: its top folder and branch; `wi title --json` answers for ITEMS, `wi mine --json` MINE
 function checkout(on: Parameters<TestBody>[1], top: string, branch: string): World {
@@ -36,13 +36,14 @@ function checkout(on: Parameters<TestBody>[1], top: string, branch: string): Wor
   on('turn.complete', () => ({ text: 'ok' }))
   on('prompt.submit', (_, e) => ({ text: e.text, context: (e as { context?: string[] }).context }))
   on('tool.call', () => ({ result: {} }) as never)
-  on('process.run', (_, e) => {
+  on('process.run', async (_, e) => {
     const [cmd, sub, arg] = e.argv
     const out = (stdout: string, exitCode = 0) => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
     if (cmd === 'git' && sub === 'rev-parse') return out(top)
     if (cmd === 'git' && sub === 'branch') return out(branch)
     if (cmd === 'wi' && sub === 'title') {
       w.lookups.push(arg ?? '')
+      await w.held
       return ITEMS[arg ?? ''] ? out(JSON.stringify(ITEMS[arg ?? ''])) : out('', 1)
     }
     if (cmd === 'wi' && sub === 'mine') return out(JSON.stringify(MINE))
@@ -126,4 +127,22 @@ test('/wi opens a picker over my items and the checkout\'s; /wi <id> takes one',
   await ui.unmount()
 
   expect((await $.command.run({ ...WI, args: '#9006' })).text).toBe('#9006 Adressesøk')
+})
+
+test('while the item I asked for is fetched, the band says so', async ($, on) => {
+  const w = checkout(on, '/r/core', 'main')
+  await $.session.start({ cwd: '/r/core', surface: 'terminal', isInteractive: true })
+  let finish = () => {}
+  w.held = new Promise<void>(resolve => { finish = resolve })
+  const asked = $.command.run({ ...WI, args: '9006' })
+  while (!w.lookups.includes('9006')) await Promise.resolve()
+  let ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /⏳/ }))?.text).toBe('⏳ henter #9006 …')
+  await ui.unmount()
+  finish()
+  await asked
+  ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /⏳/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /9006/ }))?.text).toContain('Adressesøk')
+  await ui.unmount()
 })

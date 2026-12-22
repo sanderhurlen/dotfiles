@@ -16,6 +16,7 @@ import type { Choice, Item, Link, LinkedPr } from '../types'
 // the tag declines what earlier versions stored (no fetchedAt)
 const item = atom({ plugin: 'wi-lenke', key: 'item' } as const, null, { shape: 'item-3' })
 const isStale = atom({ plugin: 'wi-lenke', key: 'isStale' } as const, false)
+const loading = atom({ plugin: 'wi-lenke', key: 'loading' } as const, '') // «henter #9006 …», only for what I asked for
 const told = atom({ plugin: 'wi-lenke', key: 'told' } as const, '')
 const choices = atom({ plugin: 'wi-lenke', key: 'choices' } as const, null, { shape: 'choices-1' })
 const here = atom({ plugin: 'wi-lenke', key: 'here' } as const, null)
@@ -112,19 +113,30 @@ function brief(now: Item) {
   return lines.join('\n')
 }
 
+// text in the band while fn runs, gone when it's over, also when it fails
+async function during<T>($: EngineInterface, text: string, fn: () => Promise<T>) {
+  await update($, loading, () => text)
+  try {
+    return await fn()
+  } finally {
+    await update($, loading, () => '')
+  }
+}
+
 async function pick($: EngineInterface, value: string) {
   await update($, choices, () => null)
   const at = await fromCheckout($)
   if (value === CHECKOUT) {
-    await show($, at.id, false, at.isPrTree)
+    await during($, at.id === null ? '' : `henter #${at.id} …`, () => show($, at.id, false, at.isPrTree))
   } else {
-    await show($, Number(value), true, at.isPrTree)
+    await during($, `henter #${value} …`, () => show($, Number(value), true, at.isPrTree))
   }
 }
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'wi', description: 'Work itemet økta jobber på; /wi velger blant mine, /wi <id> tar det' })
+    await update($, loading, () => '') // a reload cut off what was under way
     await refresh($, true)
 
     return next(e)
@@ -150,7 +162,7 @@ export const register: Register = on => {
     const given = e.args.trim().replace(/^#/, '')
     if (/^\d+$/.test(given)) {
       const at = await fromCheckout($)
-      await show($, Number(given), true, at.isPrTree)
+      await during($, `henter #${given} …`, () => show($, Number(given), true, at.isPrTree))
       const now = await read($, item)
 
       return { text: now ? `#${now.id} ${now.title}` : `#${given}` }
@@ -162,7 +174,7 @@ export const register: Register = on => {
     await update($, here, () => at.id)
     let mine: Choice[] = []
     try {
-      mine = JSON.parse(await run($, ['wi', 'mine', '--json'])) as Choice[]
+      mine = JSON.parse(await during($, 'henter dine work items …', () => run($, ['wi', 'mine', '--json']))) as Choice[]
     } catch {
       // ADO didn't answer: the picker still offers the checkout's
     }
@@ -189,6 +201,10 @@ export const register: Register = on => {
       return next(e)
     }
     const { Box, Button, Select, Text } = $.ui.resolve(e)
+    const fetching = await read($, loading)
+    if (fetching) {
+      return <Text color="yellow">⏳ {fetching}</Text>
+    }
     const list = await read($, choices)
     if (list !== null) {
       const id = await read($, here)

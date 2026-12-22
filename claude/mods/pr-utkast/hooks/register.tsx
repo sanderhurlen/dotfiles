@@ -6,6 +6,7 @@
 // a group's directory with .fleet.json for several, else the session's name (a fix may run in the
 // worktree that already has the branch); `/utkast <id>` binds one by hand, in that directory
 // only. Read again at every start and turn, so a value left from another session shows nothing here.
+// While something is under way for a PR (posting, saving, fetching threads) the row says so in place of its buttons.
 // Everything about a draft — where it lives, what it says, posting it — is `wr`'s; this
 // only shows what `wr draft --line` reports and runs `wr`.
 
@@ -22,10 +23,12 @@ const confirming = atom({ plugin: 'pr-utkast', key: 'confirming' } as const, nul
 const paneFor = atom({ plugin: 'pr-utkast', key: 'paneFor' } as const, null)
 const asked = atom({ plugin: 'pr-utkast', key: 'asked' } as const, null) // the threads of the PR in the pane
 const gone = atom({ plugin: 'pr-utkast', key: 'gone' } as const, []) // PRs posted from here a while ago: no row
+const doing = atom({ plugin: 'pr-utkast', key: 'doing' } as const, {}) // PR id → «poster …»
 
 const GONE_AFTER = 10_000
 
 const PANE = 'pr-utkast'
+const POSTING = 'poster …'
 const FLEET_DRAFT = /fleet-pr-(\d+)-(?:(?:re)?review|fix)/
 const VOTES = [
   ['approve', 'approve', 'a'],
@@ -48,6 +51,16 @@ async function wr($: EngineInterface, args: string[]) {
   const { exitCode, stdout, stderr } = await $.process.run(['wr', ...args], { timeoutMs: 60_000 })
 
   return { isOk: exitCode === 0, text: (exitCode === 0 ? stdout : stderr || stdout).trim() }
+}
+
+// text on PR id's row while fn runs, gone when it's over, also when it fails
+async function during<T>($: EngineInterface, id: number, text: string, fn: () => Promise<T>) {
+  await update($, doing, now => ({ ...now, [id]: text }))
+  try {
+    return await fn()
+  } finally {
+    await update($, doing, now => Object.fromEntries(Object.entries(now).filter(([key]) => key !== String(id))))
+  }
 }
 
 // the name fleet gave this session, '' when it has none
@@ -113,11 +126,13 @@ async function refresh($: EngineInterface) {
 
 // one `wr draft` change on PR id, then the redraw; a refusal shows as a toast
 async function edit($: EngineInterface, id: number, args: string[]) {
-  const { isOk, text } = await wr($, ['draft', String(id), ...args])
-  if (!isOk) {
-    $.ui.toast(text)
-  }
-  await refresh($)
+  await during($, id, 'lagrer …', async () => {
+    const { isOk, text } = await wr($, ['draft', String(id), ...args])
+    if (!isOk) {
+      $.ui.toast(text)
+    }
+    await refresh($)
+  })
 }
 
 // the pane for PR id; what its threads say is fetched after it opens, so it never waits for Azure
@@ -125,7 +140,7 @@ async function openPane($: EngineInterface, d: Draft, name: string) {
   await update($, paneFor, () => d.id)
   await $.ui.open({ id: PANE, title: `${name} utkast` })
   if (d.threads.length > 0) {
-    const { isOk, text } = await wr($, ['threads', String(d.id), '--json'])
+    const { isOk, text } = await during($, d.id, 'henter tråder …', () => wr($, ['threads', String(d.id), '--json']))
     if (isOk) {
       await update($, asked, () => ({ pr: d.id, threads: JSON.parse(text) as Asked[] }))
     } else {
@@ -135,9 +150,16 @@ async function openPane($: EngineInterface, d: Draft, name: string) {
 }
 
 async function post($: EngineInterface, id: number) {
-  await update($, confirming, () => null)
-  const result = await wr($, ['post', String(id)])
-  await refresh($)
+  if ((await read($, doing))[id] === POSTING) {
+    return { isOk: false, text: `!${id} postes allerede` }
+  }
+  const result = await during($, id, POSTING, async () => {
+    await update($, confirming, () => null)
+    const answer = await wr($, ['post', String(id)])
+    await refresh($)
+
+    return answer
+  })
   if (result.isOk) {
     // the ✓ row stays a moment, then the band tidies itself
     void $.clock.sleep(GONE_AFTER).then(() => update($, gone, ids => [...ids, id]))
@@ -149,6 +171,7 @@ async function post($: EngineInterface, id: number) {
 // every draft not yet posted, one after the other; one toast line per PR
 async function postAll($: EngineInterface, ids: number[]) {
   const lines = []
+  await update($, doing, now => ({ ...now, ...Object.fromEntries(ids.map(id => [id, 'i kø …'])) }))
   for (const id of ids) {
     const { isOk, text } = await post($, id)
     lines.push(isOk ? `✓ !${id}` : `✗ !${id}: ${text}`)
@@ -174,6 +197,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'post', description: 'Post review-utkastet til PR-en; /post <id> i en gruppe' })
     await $.command.register({ name: 'utkast', description: 'Vis review-utkastene; /utkast <id> velger PR' })
+    await update($, doing, () => ({})) // a reload cut off what was under way
     await refresh($)
 
     return next(e)
@@ -225,7 +249,8 @@ export const register: Register = on => {
       return next(e)
     }
     const isOne = shown.length === 1 // hotkeys only where they can't clash
-    const open = shown.filter(d => !d.isPosted)
+    const busy = await read($, doing)
+    const open = shown.filter(d => !d.isPosted && !busy[d.id])
     const names = (ds: typeof list) => ds.map(d => (d.repo ? `!${d.id} ${d.repo}` : `!${d.id}`)).join(', ')
 
     // one row per PR: its name (opens the PR, o), then short buttons; the vote and the comments say
@@ -252,6 +277,18 @@ export const register: Register = on => {
           const name = d.repo ? `!${d.id} ${d.repo}` : `!${d.id}`
           if (d.isPosted) {
             return <Text key={`line-${d.id}`} dimColor wrap="truncate-end">✓ {name} postet</Text>
+          }
+          if (busy[d.id]) {
+            return (
+              <Box key={`line-${d.id}`} gap={1}>
+                <Box flexShrink={1} flexGrow={1}>
+                  <Text wrap="truncate-end">📝 <Text color="cyan">{name}</Text></Text>
+                </Box>
+                <Box flexShrink={0}>
+                  <Text color="yellow">⏳ {busy[d.id]}</Text>
+                </Box>
+              </Box>
+            )
           }
           if (asking === d.id) {
             return (
@@ -323,9 +360,11 @@ export const register: Register = on => {
     }
     const from = await read($, asked)
     const said = from?.pr === d.id ? from.threads : []
+    const busy = (await read($, doing))[d.id]
 
     return (
       <Box flexDirection="column" gap={1}>
+        {busy ? <Text color="yellow">⏳ {busy}</Text> : null}
         {d.summary ? <Text>{d.summary}</Text> : null}
         {d.questions.map((q, i) => (
           <Text key={`question-${i + 1}`} color="yellow">? {q}</Text>
