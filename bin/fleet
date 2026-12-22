@@ -37,7 +37,8 @@
 # default ~/visense), else in the first root. Named for what they work on and their role:
 # fleet-wi-<id>-<role> / fleet-pr-<id>-<role> (fleet-pr-7012-fix, fleet-pr-6966-review), so every
 # agent on a PR or work item shows on its row and goes when it does.
-# Two tabs (tab key): «fleet», the list, and «tower», what waits for me — mail and Teams, PR drafts. Mail and Teams text is never written to screen.txt/state.json, only counts.
+# Three tabs (tab key): «fleet», the list; «tower», what waits for me — mail and Teams, PR drafts; «solar», my merged
+# PRs that aren't in prod yet, by repo (ado/solar.py). Mail and Teams text is never written to screen.txt/state.json, only counts.
 # TUI: ? what fleet does · ↑↓/jk move · enter (or m) actions for the row, starting its agent on top · →/← unfold/fold a map, spec or iteration · o open · a all PRs · ←/→ in the PR list: reviewed PRs · A autopilot · J launchd jobs · r refresh · q quit
 
 import argparse
@@ -64,6 +65,7 @@ import zlib
 
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from ado import solar as so
 from ado import TTY, ago, bold, cyan, dim, green, load, red, ts, yellow
 from tower import innboks
 from tower.config import data_rot
@@ -75,6 +77,8 @@ A, rest, me = wp.A, wr.rest, wr.me
 STATES = ("Doing", "To Do")
 OLD = 45  # days: a work item assigned to me longer than this loses me as assignee (Released); taking it back restarts the clock
 REFRESH = 15  # seconds between data refreshes
+SOLAR = 60    # seconds between solar's: merged PRs, their runs
+TABS = ("fleet", "tower", "solar")  # in the order the tab key takes them
 SKIP = "--dangerously-skip-permissions"  # every agent fleet starts, and every one dispatched from agent view
 WRITE = 15    # seconds between state file writes
 RECEIPT = 5   # seconds the bottom line shows how what I did went, before the keys are back
@@ -2875,6 +2879,81 @@ def turn_menu(x, pilot=None, agents_=None, snap=None):
     return (f"{s.hvem} · {s.emne}"[:60], opts)
 
 
+# ── solar ───────────────────────────────────────────────────────────────────
+# The third tab: my merged PRs until they're in prod, by repo. ado/solar.py reads them; nothing is approved from here.
+
+
+def solar_says(b):
+    """(icon, text, tone) for a Batch: where it stands and what it waits for."""
+    r, at = b.run, f"i {b.reached}" if b.reached else "ikke deployet noe sted"
+    if b.state == "waiting":
+        return "⏸", f"{r.next or ', '.join(r.waiting)} venter på godkjenning", "yellow"
+    if b.state == "running":
+        to = [("infra " if so.INFRA.search(n) else "") + f"til {so.env(n)}" for n in r.active if so.env(n)]
+        return "▶", f"deployer {to[0]}" if to else "bygger" if r.active else "i kø", "run"
+    if b.state == "none":
+        return "○", "ingen kjøring ennå", "dim"
+    if b.state == "failed":
+        return "✗", f"{', '.join(r.failed)} feilet · {at}", "red"
+    return "○", (f"bare {at}" if b.reached else at) + (" · ikke godkjent videre" if r.denied else ""), "yellow"
+
+
+def solar_lines(batches, errors=(), at=0.0):
+    """[(parts, row | None)] for the tab, like lines()."""
+    out = [([("⚠ ", "yellow"), (e, "yellow")], None) for e in errors]
+    if not at:
+        return out or [([("  henter …", "dim")], None)]
+    for key, title, bs in (("moving", "På vei ut", [b for b in batches if b.moving]),
+                           ("short", "Ikke i prod", [b for b in batches if not b.moving])):
+        if not bs:
+            continue
+        out += [([], None)] if out else []
+        out.append((section(key, title, n := sum(len(b.prs) for b in bs), f"PR{'er' if n > 1 else ''}"), None))
+        repo = None
+        for b in bs:
+            if b.repo != repo:
+                repo = b.repo
+                out.append(([("  " + rname(repo), hue(repo))], None))
+            icon, text, tone = solar_says(b)
+            since = b.run and (b.run.since or b.run.at) or b.prs[0].merged
+            out.append(([(f"  {icon} ", tone), (text, "flex"), ("", "fill")]
+                        + ([(f"  #{b.run.id}", "dim")] if b.run else []) + [(f"  {ago(since):>4}", age_tone(since))], b))
+            for p in b.prs:
+                out.append(([(f"      !{p.id}  ", "dim"), (p.title, "flex-dim"), ("", "fill"),
+                             (f"  {ago(p.merged):>4}", "dim")], p))
+    if not batches and not errors:
+        out.append(([("  alt du har merget er i prod", "dim")], None))
+    return out
+
+
+def solar_fix(b):
+    return wp.fix(wp.Run(b.run.raw))
+
+
+def solar_menu(x, batches=(), agents_=None):
+    """Like menu(), for a row in the solar tab."""
+    see = lambda url: lambda: subprocess.run(["open", url]) and ""
+    if isinstance(x, so.Shipped):
+        run = next((b.run for b in batches if x in b.prs), None)
+        return (f"!{x.id} {x.title[:50]}", [("o", "åpne PR-en", see(x.url), False),
+                                            *([("k", f"åpne kjøringen (#{run.id})", see(run.url), False)] if run else [])])
+    opts = [("o", "åpne kjøringen" if x.run else "åpne PR-en", see(x.url), False)]
+    # wp.fix reads the run in wp's own project, and only a finished one
+    if x.state == "failed" and x.run.result in ("failed", "partiallySucceeded") and x.project.lower() == A().project.lower():
+        old = next((n for n in agents_ or {} if n.startswith(f"fleet-run-{x.run.id}")), None)
+        opts.insert(0, ("f", "start fix-agent: finn årsaken, lag PR", lambda: solar_fix(x),
+                        f"{old} finnes allerede ({agents_[old]}) — start ny?" if old else False))
+    return (f"{rname(x.repo)} {solar_says(x)[1]}"[:60], opts)
+
+
+def solar_json(batches):
+    return [{"repo": b.repo, "project": b.project, "state": b.state, "status": solar_says(b)[1], "reached": b.reached,
+             "run": b.run.id if b.run else None, "url": b.url, "waitingStages": b.run.waiting if b.run else [],
+             "failedStages": b.run.failed if b.run else [],
+             "pullRequests": [{"id": p.id, "title": p.title, "url": p.url, "merged": p.merged.isoformat()} for p in b.prs]}
+            for b in batches]
+
+
 def status_menu(w):
     return (f"#{w.id} status", [(str(n), st + ("  (nå)" if st == w.state else ""),
                                  lambda st=st: set_state(w, st), False)
@@ -2907,7 +2986,8 @@ TONES = {"green": ((114, 2), None, ""), "red": ((203, 1), None, ""), "yellow": (
          **{f"H{i}": (c, None, "") for i, c in enumerate(_HUES)}}
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 ANIM, SEA_W, WAVES, GLINT = 3, 13, (24, 25, 31, 32, 38, 39, 45, 81), (231, 195, 159, 123, 117, 81)  # the title's sea and glint
-SECTION = {"urgent": "red", "ready": "green", "wait": "yellow", "work": "yellow", "review": "magenta", "mine": "green", "warn": "yellow", "orphan": "red"}
+SECTION = {"urgent": "red", "ready": "green", "wait": "yellow", "work": "yellow", "review": "magenta", "mine": "green", "warn": "yellow", "orphan": "red",
+           "moving": "cyan", "short": "red"}
 
 
 REPO_PREFIX = "visense-"  # every repo has it; the list shows the rest
@@ -3284,7 +3364,7 @@ def work_json(snap, w):
     return out
 
 
-def write_state(snap, everyone, open_=(), cur=None, msg="", done=False, turn=None):
+def write_state(snap, everyone, open_=(), cur=None, msg="", done=False, turn=None, sun=None):
     """screen.txt: the list as text. state.json: the same, structured (maps with all their
     open tickets, folded or not), plus how to act."""
     os.makedirs(OUT, exist_ok=True)
@@ -3298,6 +3378,8 @@ def write_state(snap, everyone, open_=(), cur=None, msg="", done=False, turn=Non
     if turn:
         screen += ["", f"tower: {len(turn.urgent)} haster · {len(turn.ready)} utkast · {len(turn.waiting)} må besvares"
                        f" · {len(turn.info.posts)} til info (innholdet vises bare i fleet)"]
+    if sun is not None:
+        screen += ["", "solar:"] + ["  " + plain(parts) for parts, _ in solar_lines(sun, at=1)]
     if msg:
         screen += ["", msg]
     screen += ["", "Handlinger: `fleet go <wi>` · `fleet review <pr>` · `fleet pr <pr> approve|auto|complete|abandon`"
@@ -3331,6 +3413,7 @@ def write_state(snap, everyone, open_=(), cur=None, msg="", done=False, turn=Non
                           "remove": f"fleet prune --id {o.sid}"} for o in snap.orphans],
         "myTurn": {"urgent": len(turn.urgent), "drafts": len(turn.ready), "waiting": len(turn.waiting),
                    "info": len(turn.info.posts)} if turn else None,
+        "notInProd": solar_json(sun) if sun is not None else None,
         "agents": snap.agents,
         "agentIdleSeconds": {n: round(v) for n, v in snap.quiet.items()},
         "agentEvents": {n: {"event": e["ev"], "kind": e.get("kind"), "message": e.get("msg") or None, "at": e.get("t")}
@@ -3534,7 +3617,7 @@ def tui(scr, a, engine):
         return pairs.get((c, -1), 0) | (curses.A_BOLD if bold else 0)
 
     def brand(t, w, sailing, fresh):
-        """«～≈∼⛵≈～ fleet» (or tower, the tab it's on): the boat sails across while fetching; when new data is in (fresh: when),
+        """«～≈∼⛵≈～ fleet» (or the tab it's on): the boat sails across while fetching; when new data is in (fresh: when),
         the waves roll and a glint sweeps over the name once. t stands still in between. Returns the x after it."""
         if not rich:
             put(0, 0, f" ⛵ {tab} ", w - 1, look("b-title"))
@@ -3566,7 +3649,8 @@ def tui(scr, a, engine):
     pop = None  # open menu: (title, options), see menu()
     edit = None  # prompt being typed: [label, text, launch(text), confirm question | False]
     loading = True
-    tab, saved = "fleet", {}  # "fleet" | "tower"; the other tab's (key, sel, top)
+    tab, saved = "fleet", {}  # one of TABS; the other tabs' (key, sel, top)
+    sun, sun_wake = ([], [], 0.0), threading.Event()  # solar: (batches, errors, when read)
     inn, inn_at = innboks.Innboks(), 0.0  # tower's mail and Teams, read every second
     pilot = Pilot(on=not a.no_autopilot)
     if pilot.error:
@@ -3599,7 +3683,21 @@ def tui(scr, a, engine):
             wake.wait(REFRESH)
             wake.clear()
 
+    def sunrise():
+        nonlocal sun
+        s_ = None
+        while True:
+            try:
+                s_ = s_ or so.Solar(lambda path, project=None: rest(path, scope="project" if project else "org", project=project),
+                                    A().org, me()[0])
+                sun = (*s_.read(), time.time())
+            except (Exception, SystemExit) as e:  # keep what was read; the tab says it's old
+                sun = (sun[0], [f"solar: {e}"], sun[2])
+            sun_wake.wait(SOLAR)
+            sun_wake.clear()
+
     threading.Thread(target=loader, daemon=True).start()
+    threading.Thread(target=sunrise, daemon=True).start()
     on_screen = []  # titles(), read every second
     auto, wanted, cur = set(), set(), None  # see follow()
 
@@ -3681,15 +3779,17 @@ def tui(scr, a, engine):
             inside = {getattr(getattr(cur, a_, None), "id", None) for a_ in ("parent", "iteration")}
             open_, auto = follow(open_, auto, wanted, want, inside)
             wanted = want
-        ls = turn_lines(turn, open_) if tab == "tower" else lines(s, a.all, open_, a.reviewed)
+        sun_ = sun  # the same one for this frame
+        ls = turn_lines(turn, open_) if tab == "tower" else solar_lines(*sun_) if tab == "solar" else \
+            lines(s, a.all, open_, a.reviewed)
         rows = [x for _, x in ls if x is not None]
         keys_ = [x.key for x in rows]
         sel = keys_.index(key) if key in keys_ else max(0, min(sel, len(rows) - 1))
         cur = rows[sel] if rows else None
         key = cur.key if cur else None
-        view = (s.at, tab, turn.n, key, msg, a.all, a.reviewed, tuple(sorted(open_, key=str)))
+        view = (s.at, sun_[2], tab, turn.n, key, msg, a.all, a.reviewed, tuple(sorted(open_, key=str)))
         if time.time() - written >= WRITE or view != shown:
-            write_state(s, a.all, open_, cur if tab != "tower" else None, msg, a.reviewed, turn)
+            write_state(s, a.all, open_, cur if tab == "fleet" else None, msg, a.reviewed, turn, sun_[0] if sun_[2] else None)
             written, shown = time.time(), view
 
         h, w = scr.getmaxyx()
@@ -3713,7 +3813,7 @@ def tui(scr, a, engine):
         top = min(max(top, at - body + 1), at)
         if sel == 0:
             top = 0
-        opened = open_rows(s, on_screen, rows) if tab != "tower" else set()
+        opened = open_rows(s, on_screen, rows) if tab == "fleet" else set()
         frame = SPIN[int(time.time() * 2) % len(SPIN)]
         for y, (parts, it) in enumerate(ls[top:top + body]):
             x, row = 1, y + 1
@@ -3743,7 +3843,9 @@ def tui(scr, a, engine):
                 put(by + n, bx, line_, w - 1 - bx, pal["cyan"] if n in (0, len(opts) + 1) else 0)
             for n, (k_, _, _, _) in enumerate(opts, 1):  # the top one is also enter: shown as ↵
                 put(by + n, bx + 3, "↵" if n == 1 else k_, 1, pal["yellow"] | curses.A_BOLD)
-        keys = "↑↓ flytt · enter valg · o åpne · tab fleet · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "tower" else \
+        out_ = sum(len(b.prs) for b in sun_[0])
+        keys = f"tab {f'solar ({out_})' if out_ else 'solar'} · ↑↓ flytt · enter valg · o åpne · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "tower" else \
+            "tab fleet · ↑↓ flytt · enter valg · o åpne · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "solar" else \
             f"tab tower{f' ({turn.n})' if turn.n else ''} · ↑↓ flytt · enter valg · →/← fold ut/inn kart/spec/iterasjon · o åpne · a {'mine' if a.all else 'alle'} PRer · A autopilot · J jobber · ? hjelp · r oppdater · q avslutt" \
                f"  ·  {short(OUT)}/screen.txt"
         if edit:
@@ -3836,13 +3938,14 @@ def tui(scr, a, engine):
         elif k in (ord("G"), curses.KEY_END):
             sel = len(rows) - 1
         elif k == 9:
-            switch("fleet" if tab == "tower" else "tower")
+            switch(TABS[(TABS.index(tab) + 1) % len(TABS)])
             continue
-        elif k == ord("a") and tab != "tower":
+        elif k == ord("a") and tab == "fleet":
             a.all = not a.all
             wake.set()
         elif k == ord("r"):
             wake.set()
+            sun_wake.set()
         elif k == ord("J"):
             try:
                 pop = jobs_menu()
@@ -3870,6 +3973,11 @@ def tui(scr, a, engine):
                 open_ = open_ | {cur.key} if unfold else open_ - {cur.key}
             elif k == ord("o") and not isinstance(cur, Info):
                 act(cur.open)
+        elif tab == "solar":
+            if k in (10, 13, curses.KEY_ENTER, ord("m")):
+                pop = solar_menu(cur, sun_[0], s.agents)
+            elif k == ord("o"):
+                act(lambda: subprocess.run(["open", cur.url]) and "")
         elif isinstance(cur, (ReviewHeader, Review, Group)) and k in (curses.KEY_LEFT, curses.KEY_RIGHT, ord("h"), ord("l")):
             a.reviewed = not a.reviewed  # same snapshot, the other side of the PR list; the row may be gone there
             key = REVIEW_HEADER.key
@@ -4125,7 +4233,7 @@ GUIDE = """\
 
 {b}ORG{r}  {org} (alle prosjekter)
 
-{b}TOWER{r}  {d}(tab bytter mellom fleet, lista under, og tower, mail, Teams og utkast som venter på meg; navnet i toppen sier hvor jeg er){r}
+{b}TOWER{r}  {d}(tab bytter mellom fleet, lista under, tower, mail, Teams og utkast som venter på meg, og solar; navnet i toppen sier hvor jeg er){r}
   Haster         det triagen til tower sier haster, mail og Teams
   Utkast         klare til å gå gjennom: ✉ mail, ◆ Teams, ⇄ PR (review eller svar i trådene mine)
   Du må svare    ✉ mail og ◆ Teams der noen venter på deg og utkastet mangler, skrives eller feilet
@@ -4140,6 +4248,14 @@ GUIDE = """\
   Fleet kjører `tower motor` i bakgrunnen: den henter, triagerer, skriver og lærer av svarene. Den stopper med fleet.
   Sluttet innloggingen å virke: `tower login`. Fleet leser tower.db og bestiller det jeg velger. Kommer det en ny
   melding i mellomtiden, gjøres det ikke. screen.txt og state.json får bare antall, aldri innhold.
+
+{b}SOLAR{r}  {d}(PR-ene mine fra de er merget til de er i prod, per repo; siste 14 dager, leses hvert minutt){r}
+  På vei ut      ▶ bygger/deployer · ⏸ venter på godkjenning · ○ ingen kjøring ennå
+  Ikke i prod    ✗ noe feilet · ○ stoppet i dev/staging, f.eks. fordi godkjenningen utløp
+  En rad er en kjøring, med PR-ene som går ut med den under. En PR er ute når en kjøring som har commiten er i prod,
+  også en senere enn sin egen; da forsvinner den. Venter flere kjøringer, vises den som er kommet lengst, så den nyeste.
+  Miljøet leses av navnet på steget («Deploy to Staging»). Repoer uten slike steg vises ikke.
+  enter          o åpne kjøringen/PR-en (k kjøringen fra en PR) · f fix-agent på en som feilet. Godkjennes i `wp`/ADO.
 
 {b}FLEET, LISTA{r}
   Work items   tildelt meg, state To Do eller Doing. Doing først (●, To Do ○), så ▸/▾ på kart/spec. Tickets: ○ ledig ▶ tatt ⏸ blokkert ✓ done.
