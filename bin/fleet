@@ -37,9 +37,9 @@
 # default ~/visense), else in the first root. Named for what they work on and their role:
 # fleet-wi-<id>-<role> / fleet-pr-<id>-<role> (fleet-pr-7012-fix, fleet-pr-6966-review), so every
 # agent on a PR or work item shows on its row and goes when it does.
-# Three tabs (tab key): «fleet», the list; «tower», what waits for me — mail and Teams, PR drafts; «solar», my merged
+# Three tabs (1/2/3, or tab for the next): «fleet», the list; «tower», what waits for me — mail and Teams, PR drafts; «solar», my merged
 # PRs that aren't in prod yet, by repo (ado/solar.py). Mail and Teams text is never written to screen.txt/state.json, only counts.
-# TUI: ? what fleet does · ↑↓/jk move · enter (or m) actions for the row, starting its agent on top · →/← unfold/fold a map, spec or iteration · o open · a all PRs · ←/→ in the PR list: reviewed PRs · A autopilot · J launchd jobs · r refresh · q quit
+# TUI: ? what fleet does · 1/2/3 fleet/tower/solar · ↑↓/jk move · enter (or m) actions for the row, starting its agent on top · →/← unfold/fold a map, spec or iteration · o open · a all PRs · ←/→ in the PR list: reviewed PRs · A autopilot · J launchd jobs · r refresh · q quit
 
 import argparse
 import concurrent.futures
@@ -3917,9 +3917,11 @@ def tui(scr, a, engine):
             for n, (k_, _, _, _) in enumerate(opts, 1):  # the top one is also enter: shown as ↵
                 put(by + n, bx + 3, "↵" if n == 1 else k_, 1, pal["yellow"] | curses.A_BOLD)
         out_ = sum(len(b.prs) for b in sun_[0])
-        keys = f"tab {f'solar ({out_})' if out_ else 'solar'} · ↑↓ flytt · enter valg · o åpne · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "tower" else \
-            "tab fleet · ↑↓ flytt · enter valg · o åpne · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "solar" else \
-            f"tab tower{f' ({turn.n})' if turn.n else ''} · ↑↓ flytt · enter valg · →/← fold ut/inn kart/spec/iterasjon · o åpne · a {'mine' if a.all else 'alle'} PRer · A autopilot · J jobber · ? hjelp · r oppdater · q avslutt" \
+        count = {"tower": turn.n, "solar": out_}
+        tabs = " · ".join(f"{n} {t}" + (f" ({count[t]})" if count.get(t) else "") for n, t in enumerate(TABS, 1) if t != tab)
+        keys = f"{tabs} · ↑↓ flytt · enter valg · o åpne · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "tower" else \
+            f"{tabs} · ↑↓ flytt · enter valg · o åpne · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "solar" else \
+            f"{tabs} · ↑↓ flytt · enter valg · →/← fold ut/inn kart/spec/iterasjon · o åpne · a {'mine' if a.all else 'alle'} PRer · A autopilot · J jobber · ? hjelp · r oppdater · q avslutt" \
                f"  ·  {short(OUT)}/screen.txt"
         if edit:
             put(h - 1, 0, f"{edit[0]}: {edit[1]}"[-(w - 2):] + "█", w - 1, pal["cyan"] | curses.A_BOLD)
@@ -4012,6 +4014,9 @@ def tui(scr, a, engine):
             sel = len(rows) - 1
         elif k == 9:
             switch(TABS[(TABS.index(tab) + 1) % len(TABS)])
+            continue
+        elif ord("1") <= k < ord("1") + len(TABS):
+            switch(TABS[k - ord("1")])
             continue
         elif k == ord("a") and tab == "fleet":
             a.all = not a.all
@@ -4306,7 +4311,7 @@ GUIDE = """\
 
 {b}ORG{r}  {org} (alle prosjekter)
 
-{b}TOWER{r}  {d}(tab bytter mellom fleet, lista under, tower, mail, Teams og utkast som venter på meg, og solar; navnet i toppen sier hvor jeg er){r}
+{b}TOWER{r}  {d}(1 fleet, 2 tower, 3 solar, tab tar neste: fleet, lista under, tower, mail, Teams og utkast som venter på meg, og solar; navnet i toppen sier hvor jeg er){r}
   Haster         det triagen til tower sier haster, mail og Teams
   Utkast         klare til å gå gjennom: ✉ mail, ◆ Teams, ⇄ PR (review eller svar i trådene mine)
   Du må svare    ✉ mail og ◆ Teams der noen venter på deg og utkastet mangler, skrives eller feilet
