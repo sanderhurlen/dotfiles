@@ -328,8 +328,8 @@ file er stien fra repoets rot, line er linja i den nye versjonen. Kommentarene s
 til forfatteren, på norsk, presise og med hvorfor. suggestions = godkjent med forslag
 som ikke blokkerer; wait = noe må fikses først. replies og resolve er for en ny runde:
 svar i, og merk som fikset, tråder fra `wr threads {id}`. Når vi blir enige om endringer,
-skriv hele fila på nytt. Jeg kan hoppe over kommentarer (skip: true) og bytte stemme
-selv. `wr post {id}` poster utkastet; det gjør jeg, ikke du."""
+skriv hele fila på nytt. Jeg kan hoppe over kommentarer og svar (skip: true; et svar som
+hoppes over, lukker heller ikke tråden) og bytte stemme selv. `wr post {id}` poster utkastet; det gjør jeg, ikke du."""
 
 
 def draft_path(id):
@@ -380,22 +380,34 @@ def last_round(id):
         return None
 
 
+def to_send(d):
+    """(replies, resolve) that go out: a reply I skip leaves its thread alone, so it isn't resolved either."""
+    rs = d.get("replies") or []
+    off = {r["thread"] for r in rs if r.get("skip")}
+    return [r for r in rs if not r.get("skip")], [t for t in d.get("resolve") or [] if t not in off]
+
+
 def draft_line(d):
-    """«approve med forslag · 3 av 4 kommentarer (2 i koden) · 2 svar · 1 lukkes · 1 spørsmål»."""
+    """«approve med forslag · 3 av 4 kommentarer (2 i koden) · 2 svar · 1 lukkes · 1 spørsmål»; only answers
+    (a fix): «2 svar · 1 lukkes»."""
     cs = d.get("comments") or []
     on = [c for c in cs if not c.get("skip")]
     inline = sum(1 for c in on if c.get("file"))
     n = f"{len(on)} av {len(cs)}" if len(on) != len(cs) else str(len(cs))
-    rs, fx, qs = len(d.get("replies") or []), len(d.get("resolve") or []), len(d.get("questions") or [])
-    return " · ".join([VOTE_TEXT[d.get("vote", "none")],
-                       f"{n} kommentar{'er' if len(cs) != 1 else ''}" + (f" ({inline} i koden)" if inline else ""),
-                       *([f"{rs} svar"] if rs else []), *([f"{fx} lukkes"] if fx else []),
+    sent, fixed = to_send(d)
+    rs, fx, qs = len(d.get("replies") or []), len(fixed), len(d.get("questions") or [])
+    answers = not cs and d.get("vote", "none") == "none" and (rs or fx)
+    return " · ".join([*([] if answers else [
+                           VOTE_TEXT[d.get("vote", "none")],
+                           f"{n} kommentar{'er' if len(cs) != 1 else ''}" + (f" ({inline} i koden)" if inline else "")]),
+                       *([f"{len(sent)} av {rs} svar" if len(sent) != rs else f"{rs} svar"] if rs else []), *([f"{fx} lukkes"] if fx else []),
                        *([f"{qs} spørsmål"] if qs else []),
                        *([f"postet {ago(ts(d['posted']))}"] if d.get("posted") else [])])
 
 
-def edit_draft(id, vote=None, skip=None):
-    """Set the vote, and/or flip whether comment number skip (1-based) is posted. Returns the line."""
+def edit_draft(id, vote=None, skip=None, skip_reply=None, resolve=None):
+    """Set the vote, and/or flip whether comment number skip (1-based) is posted, whether the answer in
+    thread skip_reply is, and whether thread resolve is set fixed. Returns the line."""
     d = load_draft(id)
     if d is None:
         raise RuntimeError(f"ingen utkast for !{id}")
@@ -408,6 +420,18 @@ def edit_draft(id, vote=None, skip=None):
         if not 1 <= skip <= len(cs):
             raise RuntimeError(f"utkastet til !{id} har {len(cs)} kommentarer")
         cs[skip - 1]["skip"] = not cs[skip - 1].get("skip")
+    if skip_reply is not None:
+        rs = [x for x in d.get("replies") or [] if x["thread"] == skip_reply]
+        if not rs:
+            raise RuntimeError(f"utkastet til !{id} har ikke noe svar i tråd {skip_reply}")
+        off = not rs[0].get("skip")
+        for x in rs:
+            x["skip"] = off
+    if resolve is not None:
+        ts_ = d.get("resolve") or []
+        if resolve not in ts_ and not any(x["thread"] == resolve for x in d.get("replies") or []):
+            raise RuntimeError(f"utkastet til !{id} har ikke tråd {resolve}")
+        d["resolve"] = [t for t in ts_ if t != resolve] if resolve in ts_ else [*ts_, resolve]
     save_draft(id, d)
     return draft_line(d)
 
@@ -432,10 +456,11 @@ def post(id, dry=False, again=False):
             at = {"line": int(c["line"]), "offset": 1}
             body["threadContext"] = {"filePath": "/" + c["file"].lstrip("/"), "rightFileStart": at, "rightFileEnd": at}
         made.append(rest(base, body, method="POST", project=pr.project)["id"])
-    for r in d.get("replies") or []:
+    replies, resolve = to_send(d)
+    for r in replies:
         rest(f"{base}/{r['thread']}/comments", {"parentCommentId": 1, "content": r["text"], "commentType": 1},
              method="POST", project=pr.project)
-    for t in d.get("resolve") or []:
+    for t in resolve:
         rest(f"{base}/{t}", {"status": 2}, method="PATCH", project=pr.project)
     vote = VOTES[d.get("vote", "none")]
     if vote is not None:
@@ -446,8 +471,8 @@ def post(id, dry=False, again=False):
     with open(log_path(id), "a") as f:
         f.write(json.dumps({"at": d["posted"], "commit": (pr.raw.get("lastMergeSourceCommit") or {}).get("commitId"),
                             "vote": d.get("vote", "none"), "threads": made,
-                            "replied": [r["thread"] for r in d.get("replies") or []],
-                            "resolved": d.get("resolve") or []}, ensure_ascii=False) + "\n")
+                            "replied": [r["thread"] for r in replies],
+                            "resolved": resolve}, ensure_ascii=False) + "\n")
     return f"✓ postet på !{id}: {draft_line(d)}"
 
 
@@ -465,16 +490,37 @@ def show_draft(id):
         where = f"{c['file']}:{c['line']}" if c.get("file") else "PR"
         print(f"\n{dim(f'{n}.')} {cyan(where)}" + (dim("  (hoppes over)") if c.get("skip") else ""))
         print(dim(c["text"]) if c.get("skip") else c["text"])
-    for r in d.get("replies") or []:
-        print(f"\n{cyan(f'svar i tråd {r['thread']}')}\n{r['text']}")
-    if d.get("resolve"):
-        print(f"\n{green('lukkes som fikset:')} " + ", ".join(str(t) for t in d["resolve"]))
+    answers = draft_threads(d)
+    try:  # what each answer is to; the draft shows without it when Azure can't be reached
+        asked = {t["id"]: t for t in thread_list(id)} if answers else {}
+    except (RuntimeError, OSError):
+        asked = {}
+    for a in answers:
+        t = asked.get(a["thread"])
+        state = "  (hoppes over)" if a["skip"] else "  → lukkes som fikset" if a["resolve"] else "  → forblir åpen"
+        print(f"\n{cyan(t['where'] if t else f'tråd {a['thread']}')}" + dim(state))
+        for c in t["comments"] if t else []:
+            print(dim(f"  │ {c['who']}: {c['text']}"))
+        if a["text"]:
+            print(dim(a["text"]) if a["skip"] else a["text"])
     for q in d.get("questions") or []:
         print(f"\n{yellow('?')} {q}")
 
 
-def threads(id, mine=False):
-    """The PR's discussion threads, oldest first, system threads left out: one block per thread."""
+def draft_threads(d):
+    """The draft's entries for existing threads, one per thread: {thread, text ("" when only resolved), skip, resolve}."""
+    out = {}
+    for r in d.get("replies") or []:
+        e = out.setdefault(r["thread"], {"thread": r["thread"], "text": "", "skip": bool(r.get("skip")),
+                                         "resolve": r["thread"] in (d.get("resolve") or [])})
+        e["text"] = "\n\n".join(filter(None, [e["text"], r["text"]]))
+    for t in d.get("resolve") or []:
+        out.setdefault(t, {"thread": t, "text": "", "skip": False, "resolve": True})
+    return list(out.values())
+
+
+def thread_list(id, mine=False):
+    """The PR's discussion threads, oldest first, system threads left out: [{id, where, status, comments: [{who, text}]}]."""
     pr = PR(rest(f"git/pullrequests/{id}", scope="org"))
     raw = rest(f"git/repositories/{pr.raw['repository']['id']}/pullRequests/{id}/threads",
                project=pr.project)["value"]
@@ -489,11 +535,17 @@ def threads(id, mine=False):
             if ctx.get("filePath") else "PR"
         status = t.get("status") if isinstance(t.get("status"), int) else \
             {"active": 1, "fixed": 2, "wontFix": 3, "closed": 4, "byDesign": 5, "pending": 6}.get(t.get("status"), 0)
-        head = f"{bold(f'tråd {t['id']}')}  {cyan(where)}  {THREAD.get(status, str(t.get('status')))}"
-        body = [f"  {dim((c.get('author') or {}).get('displayName', '?') + ':')} {html_text(c.get('content') or '')}"
-                for c in cs]
-        out.append("\n".join([head, *body]))
+        out.append({"id": t["id"], "where": where, "status": THREAD.get(status, str(t.get("status"))),
+                    "comments": [{"who": (c.get("author") or {}).get("displayName", "?"),
+                                  "text": html_text(c.get("content") or "")} for c in cs]})
     return out
+
+
+def threads(id, mine=False):
+    """thread_list as text, one block per thread."""
+    return ["\n".join([f"{bold(f'tråd {t['id']}')}  {cyan(t['where'])}  {t['status']}",
+                       *(f"  {dim(c['who'] + ':')} {c['text']}" for c in t["comments"])])
+            for t in thread_list(id, mine)]
 
 
 def html_text(s):
@@ -759,14 +811,15 @@ def cmd_draft(a):
         return print(draft_path(a.id))
     if a.format:
         return print(DRAFT_FORMAT.format(id=a.id, path=draft_path(a.id)))
-    if a.vote or a.skip:
-        return print(guard(edit_draft, a.id, a.vote, a.skip))
+    if a.vote or a.skip or a.skip_reply or a.resolve:
+        return print(guard(edit_draft, a.id, a.vote, a.skip, a.skip_reply, a.resolve))
     if a.json:
         return print(json.dumps(guard(load_draft, a.id), ensure_ascii=False))
     if a.line:
         d = guard(load_draft, a.id)
         return print(json.dumps({"line": draft_line(d), "posted": bool(d.get("posted")), "vote": d.get("vote", "none"),
-                                 "goal": d.get("goal") or "",
+                                 "goal": d.get("goal") or "", "summary": d.get("summary") or "",
+                                 "questions": d.get("questions") or [], "threads": draft_threads(d),
                                  "comments": [{"where": f"{c['file']}:{c['line']}" if c.get("file") else "PR",
                                                "text": c["text"], "skip": bool(c.get("skip"))}
                                               for c in d.get("comments") or []]} if d else None,
@@ -775,6 +828,8 @@ def cmd_draft(a):
 
 
 def cmd_threads(a):
+    if a.json:
+        return print(json.dumps(guard(thread_list, a.id, a.mine), ensure_ascii=False))
     print("\n\n".join(guard(threads, a.id, a.mine)) or dim("ingen tråder"))
 
 
@@ -806,7 +861,9 @@ GUIDE = """\
                               -n vis bare · --again post på nytt
   wr draft <id> --vote V    bytt stemme: approve · suggestions · wait · reject · none
   wr draft <id> --skip N    kommentar N med/ikke med når utkastet postes
-  wr threads <id> [-m]      trådene på PR-en: status, file:line, alle kommentarer (-m bare mine)
+  wr draft <id> --skip-reply T   svaret i tråd T med/ikke med (uten svaret lukkes tråden heller ikke)
+  wr draft <id> --resolve T      tråd T lukkes som fikset / forblir åpen
+  wr threads <id> [-m]      trådene på PR-en: status, file:line, alle kommentarer (-m bare mine, --json)
   wr help [kommando]        denne teksten, eller flaggene til én kommando
 
 {b}TASTER{r}  {d}(levende liste){r}
@@ -905,15 +962,18 @@ def main():
     s.add_argument("id", type=int)
     s.add_argument("--path", action="store_true", help="print where the draft lives")
     s.add_argument("--format", action="store_true", help="the draft's format, for the agent writing it")
-    s.add_argument("--line", action="store_true", help='{line, posted, vote, comments} as JSON for the mod, null without a draft')
+    s.add_argument("--line", action="store_true", help='{line, posted, vote, comments, threads, …} as JSON for the mod, null without a draft')
     s.add_argument("--json", action="store_true", help="the draft as it is, null without one")
     s.add_argument("--vote", choices=list(VOTES), help="set the vote")
     s.add_argument("--skip", type=int, metavar="N", help="flip whether comment N is posted")
+    s.add_argument("--skip-reply", type=int, metavar="T", help="flip whether the answer in thread T is posted")
+    s.add_argument("--resolve", type=int, metavar="T", help="flip whether thread T is set fixed")
     s.set_defaults(fn=cmd_draft)
 
     s = sub.add_parser("threads", help="a PR's discussion threads with status and replies")
     s.add_argument("id", type=int)
     s.add_argument("-m", "--mine", action="store_true", help="only threads I started")
+    s.add_argument("--json", action="store_true", help="as JSON, for the mod")
     s.set_defaults(fn=cmd_threads)
 
     s = sub.add_parser("post", help="post the draft's comments and vote")

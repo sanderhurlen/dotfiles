@@ -10,7 +10,7 @@ const BAND = {
 } as const
 const LINE = (vote: string) => ({
   line: 'approve med forslag · 7 kommentarer', posted: false, vote,
-  comments: [{ where: 'a.cs:1', text: 'x', skip: false }],
+  comments: [{ where: 'a.cs:1', text: 'x', skip: false }], threads: [], summary: '', questions: [],
 })
 
 test('a group: one row per PR, the vote steps on', async ($, on) => {
@@ -113,4 +113,39 @@ test('a group: Post alle asks once, posts each, and the ✓ rows go after a whil
   ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /8503/ })).toBeUndefined()
   await ui.unmount()
+})
+
+test('a fix in the go worktree: found by session name, its answers under the threads they are to', async ($, on) => {
+  const ran: string[][] = []
+  on('command.register', () => ({ value: { command: 'x' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/r/visense-bff/.claude/worktrees/10150-trial' }))
+  on('session.id', () => ({ value: 's1' }))
+  on('fs.read', () => { throw new Error('no manifest') })
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  on('process.run', (_, e) => {
+    ran.push([...e.argv])
+    const out = e.argv[0] === 'claude' ? [{ sessionId: 's0', name: 'fleet-pr-1-fix' }, { sessionId: 's1', name: 'fleet-pr-8600-fix' }]
+      : e.argv[1] === 'threads' ? [{ id: 7, where: 'src/a.cs:33', status: 'aktiv', comments: [{ who: 'Kari', text: 'Blir 500' }] }]
+        : { line: '1 svar · 1 lukkes', posted: false, vote: 'none', comments: [], summary: 'Fikset', questions: ['Sikker?'],
+            threads: [{ thread: 7, text: 'Enig, fikset', skip: false, resolve: true }] }
+    return { value: { exitCode: 0, stdout: JSON.stringify(out), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  await $.session.start({ cwd: '/r', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /!8600/ }))?.text).toContain('!8600 visense-bff')
+  expect(await ui.find({ type: 'Text', text: /💬1 svar/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /▸/ })).toBeUndefined()
+  await ui.press({ key: 'comments-8600' })
+  await ui.unmount()
+
+  const pane = await $.ui.mount({ plugin: 'pr-utkast', component: 'Pane', requestId: 'pr-utkast', surface: 'terminal', props: {} } as never)
+  for (const text of [/src\/a.cs:33/, /Kari: Blir 500/, /Enig, fikset/, /Sikker\?/]) {
+    expect(await pane.find({ type: 'Text', text })).toBeDefined()
+  }
+  await pane.press({ key: 'reply-7' })
+  await pane.press({ key: 'resolve-7' })
+  await pane.unmount()
+  expect(ran).toContainEqual(['wr', 'draft', '8600', '--skip-reply', '7'])
+  expect(ran).toContainEqual(['wr', 'draft', '8600', '--resolve', '7'])
 })

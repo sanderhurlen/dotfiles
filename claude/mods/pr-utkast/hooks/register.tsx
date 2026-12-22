@@ -1,9 +1,10 @@
 // pr-utkast — the review drafts a fleet agent writes (`wr draft`), above the prompt: one
 // line per PR with its summary, buttons to switch the vote and to post, and a pane to pick
-// which comments go out; /post and /utkast do the same from the prompt. A group has «Post alle»
+// which comments and answers go out, each answer under the thread it is to; /post and /utkast do the same from the prompt. A group has «Post alle»
 // (p), asked once; a posted PR is a ✓ row that goes 10 s after it was posted from here. The PRs come from
 // the session's directory: fleet's worktree fleet-pr-<id>-review (or -rereview, or -fix) for one PR,
-// a group's directory with .fleet.json for several; `/utkast <id>` binds one by hand, in that directory
+// a group's directory with .fleet.json for several, else the session's name (a fix may run in the
+// worktree that already has the branch); `/utkast <id>` binds one by hand, in that directory
 // only. Read again at every start and turn, so a value left from another session shows nothing here.
 // Everything about a draft — where it lives, what it says, posting it — is `wr`'s; this
 // only shows what `wr draft --line` reports and runs `wr`.
@@ -11,14 +12,15 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Draft, Pr } from '../types'
+import type { Asked, Draft, Pr } from '../types'
 
 // the tags decline what earlier versions stored, which outlives a reload (prs-2: a single PR has its repo)
 const prs = atom({ plugin: 'pr-utkast', key: 'prs' } as const, [], { shape: 'prs-2' })
 const bound = atom({ plugin: 'pr-utkast', key: 'bound' } as const, { cwd: '', ids: [] }) // /utkast <id>, where
-const drafts = atom({ plugin: 'pr-utkast', key: 'drafts' } as const, [], { shape: 'drafts-2' })
+const drafts = atom({ plugin: 'pr-utkast', key: 'drafts' } as const, [], { shape: 'drafts-3' })
 const confirming = atom({ plugin: 'pr-utkast', key: 'confirming' } as const, null)
 const paneFor = atom({ plugin: 'pr-utkast', key: 'paneFor' } as const, null)
+const asked = atom({ plugin: 'pr-utkast', key: 'asked' } as const, null) // the threads of the PR in the pane
 const gone = atom({ plugin: 'pr-utkast', key: 'gone' } as const, []) // PRs posted from here a while ago: no row
 
 const GONE_AFTER = 10_000
@@ -32,7 +34,15 @@ const VOTES = [
   ['reject', 'reject', 'r'],
 ] as const
 
-type Line = { line: string; posted: boolean; vote: string; comments: { where: string; text: string; skip: boolean }[] }
+type Line = {
+  line: string
+  posted: boolean
+  vote: string
+  summary: string
+  questions: string[]
+  comments: { where: string; text: string; skip: boolean }[]
+  threads: { thread: number; text: string; skip: boolean; resolve: boolean }[]
+}
 
 async function wr($: EngineInterface, args: string[]) {
   const { exitCode, stdout, stderr } = await $.process.run(['wr', ...args], { timeoutMs: 60_000 })
@@ -40,7 +50,20 @@ async function wr($: EngineInterface, args: string[]) {
   return { isOk: exitCode === 0, text: (exitCode === 0 ? stdout : stderr || stdout).trim() }
 }
 
-// the PRs this session reviews: a group's .fleet.json, else the PR in fleet's worktree name
+// the name fleet gave this session, '' when it has none
+async function sessionName($: EngineInterface) {
+  try {
+    const id = await $.session.id()
+    const { stdout } = await $.process.run(['claude', 'agents', '--json'], { timeoutMs: 10_000 })
+    const agents = JSON.parse(stdout) as { sessionId?: string; name?: string }[]
+
+    return agents.find(a => a.sessionId === id)?.name ?? ''
+  } catch {
+    return ''
+  }
+}
+
+// the PRs this session writes drafts for: a group's .fleet.json, else the PR in fleet's worktree or session name
 async function find($: EngineInterface): Promise<Pr[]> {
   const cwd = await $.session.cwd()
   try {
@@ -48,7 +71,7 @@ async function find($: EngineInterface): Promise<Pr[]> {
 
     return manifest.prs
   } catch {
-    const found = FLEET_DRAFT.exec(cwd)
+    const found = FLEET_DRAFT.exec(cwd) ?? FLEET_DRAFT.exec(await sessionName($))
     // fleet's worktrees sit in the clone: <clone>/.claude/worktrees/fleet-pr-<id>-…
     const clone = /([^/]+)\/\.claude\/worktrees\//.exec(cwd)
 
@@ -79,6 +102,9 @@ async function refresh($: EngineInterface) {
         isPosted: found.posted,
         vote: found.vote,
         comments: found.comments.map(c => ({ where: c.where, text: c.text, isSkipped: c.skip })),
+        threads: found.threads.map(t => ({ id: t.thread, text: t.text, isSkipped: t.skip, isResolved: t.resolve })),
+        summary: found.summary,
+        questions: found.questions,
       })
     }
   }
@@ -92,6 +118,20 @@ async function edit($: EngineInterface, id: number, args: string[]) {
     $.ui.toast(text)
   }
   await refresh($)
+}
+
+// the pane for PR id; what its threads say is fetched after it opens, so it never waits for Azure
+async function openPane($: EngineInterface, d: Draft, name: string) {
+  await update($, paneFor, () => d.id)
+  await $.ui.open({ id: PANE, title: `${name} utkast` })
+  if (d.threads.length > 0) {
+    const { isOk, text } = await wr($, ['threads', String(d.id), '--json'])
+    if (isOk) {
+      await update($, asked, () => ({ pr: d.id, threads: JSON.parse(text) as Asked[] }))
+    } else {
+      $.ui.toast(text)
+    }
+  }
 }
 
 async function post($: EngineInterface, id: number) {
@@ -236,6 +276,8 @@ export const register: Register = on => {
           }
           const at = VOTES.findIndex(([vote]) => vote === d.vote)
           const [nextVote] = VOTES[(at + 1) % VOTES.length] ?? VOTES[0]
+          // a fix on my own PR: answers in its threads, nothing to vote on
+          const isAnswers = d.vote === 'none' && d.comments.length === 0 && d.threads.length > 0
           const voteLabel = VOTES[at]?.[1] ?? 'stemme'
 
           return (
@@ -255,16 +297,15 @@ export const register: Register = on => {
                 <Button
                   key={`comments-${d.id}`}
                   hotkey={isOne ? 'k' : undefined}
-                  onPress={async () => {
-                    await update($, paneFor, () => d.id)
-                    await $.ui.open({ id: PANE, title: `${name} kommentarer` })
-                  }}
+                  onPress={() => openPane($, d, name)}
                 >
-                  <Text>💬{d.comments.length}</Text>
+                  <Text>{isAnswers ? `💬${d.threads.length} svar` : `💬${d.comments.length + d.threads.length}`}</Text>
                 </Button>
-                <Button key={`vote-${d.id}`} hotkey={isOne ? 's' : undefined} onPress={() => edit($, d.id, ['--vote', nextVote])}>
-                  <Text>{voteLabel} ▸</Text>
-                </Button>
+                {isAnswers ? null : (
+                  <Button key={`vote-${d.id}`} hotkey={isOne ? 's' : undefined} onPress={() => edit($, d.id, ['--vote', nextVote])}>
+                    <Text>{voteLabel} ▸</Text>
+                  </Button>
+                )}
               </Box>
             </Box>
           )
@@ -278,21 +319,53 @@ export const register: Register = on => {
     const id = await read($, paneFor)
     const d = (await read($, drafts)).find(one => one.id === id)
     if (d === undefined) {
-      return <Text dimColor>Ingen kommentarer i utkastet.</Text>
+      return <Text dimColor>Ingen utkast.</Text>
     }
-    if (d.comments.length === 0) {
-      return <Text dimColor>Ingen kommentarer i utkastet.</Text>
-    }
+    const from = await read($, asked)
+    const said = from?.pr === d.id ? from.threads : []
 
     return (
       <Box flexDirection="column" gap={1}>
-        <Text dimColor>Trykk på en kommentar for å ta den med eller hoppe over den.</Text>
+        {d.summary ? <Text>{d.summary}</Text> : null}
+        {d.questions.map((q, i) => (
+          <Text key={`question-${i + 1}`} color="yellow">? {q}</Text>
+        ))}
+        {d.comments.length + d.threads.length === 0 ? (
+          <Text dimColor>Ingen kommentarer i utkastet.</Text>
+        ) : (
+          <Text dimColor>Trykk på en kommentar eller et svar for å ta det med eller hoppe over det.</Text>
+        )}
         {d.comments.map((c, i) => (
           <Button key={`comment-${i + 1}`} onPress={() => edit($, d.id, ['--skip', String(i + 1)])}>
             {c.isSkipped ? '[ ] ' : '[x] '}
             <Text color="cyan">{c.where}</Text> <Text dimColor={c.isSkipped}>{c.text}</Text>
           </Button>
         ))}
+        {d.threads.map(t => {
+          const thread = said.find(one => one.id === t.id)
+
+          return (
+            <Box key={`thread-${t.id}`} flexDirection="column">
+              <Text color="cyan">{thread?.where ?? `tråd ${t.id}`}</Text>
+              {(thread?.comments ?? []).map((c, i) => (
+                <Text key={`said-${t.id}-${i + 1}`} dimColor>│ {c.who}: {c.text}</Text>
+              ))}
+              {t.text ? (
+                <Button key={`reply-${t.id}`} onPress={() => edit($, d.id, ['--skip-reply', String(t.id)])}>
+                  {t.isSkipped ? '[ ] ' : '[x] '}
+                  <Text dimColor={t.isSkipped}>{t.text}</Text>
+                </Button>
+              ) : null}
+              {t.isSkipped ? null : t.text ? (
+                <Button key={`resolve-${t.id}`} onPress={() => edit($, d.id, ['--resolve', String(t.id)])}>
+                  {t.isResolved ? '[x] ' : '[ ] '}lukk tråden som fikset
+                </Button>
+              ) : (
+                <Text>→ lukkes som fikset, uten svar</Text>
+              )}
+            </Box>
+          )
+        })}
       </Box>
     )
   })

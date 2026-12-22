@@ -217,6 +217,30 @@ def test_wr_post_skips_replies_resolves_and_logs(ado, run, tmp_path):
     assert log["commit"] == "abc123" and log["threads"] == [9] and log["resolved"] == [8]
 
 
+def test_wr_draft_answers(ado, run, tmp_path):
+    import json
+    d = tmp_path / ".local/state/wr/review/41.json"
+    d.parent.mkdir(parents=True)
+    d.write_text(json.dumps({"vote": "none", "replies": [{"thread": 7, "text": "fikset"}, {"thread": 8, "text": "uenig"}],
+                             "resolve": [7]}))
+    ado.on("GET", r"/_apis/git/pullrequests/41", pr())
+    ado.on("GET", r"/_apis/connectionData", {"authenticatedUser": {"id": "me-id", "properties": {}}})
+    ado.on("GET", r"/Demo/_apis/git/repositories/r1/pullRequests/41/threads", {"value": [
+        {"id": 7, "status": "active", "threadContext": {"filePath": "/src/a.cs", "rightFileStart": {"line": 3}},
+         "comments": [{"author": {"displayName": "Kari"}, "content": "Blir 500"}]}]})
+    shown = run("wr", "draft", "41").stdout
+    assert "2 svar · 1 lukkes" in shown and "ingen stemme" not in shown
+    assert "src/a.cs:3" in shown and "Kari: Blir 500" in shown and "tråd 8" in shown
+    assert run("wr", "draft", "41", "--skip-reply", "7").stdout.strip() == "1 av 2 svar"  # skipped: not resolved either
+    assert run("wr", "draft", "41", "--resolve", "8").stdout.strip() == "1 av 2 svar · 1 lukkes"
+    assert run("wr", "draft", "41", "--skip-reply", "9").returncode == 1
+    ado.on("POST", r"/Demo/_apis/git/repositories/r1/pullRequests/41/threads/8/comments", {"id": 2})
+    ado.on("PATCH", r"/Demo/_apis/git/repositories/r1/pullRequests/41/threads/8", {"id": 8})
+    r = run("wr", "post", "41")
+    assert r.returncode == 0, r.stderr
+    assert [p.split("?")[0].split("/threads/")[1] for m, p, b in ado.seen if m in ("POST", "PATCH")] == ["8/comments", "8"]
+
+
 def test_fleet_rereview_after_a_push(tmp_path, monkeypatch):
     import json
     from ado import load
