@@ -241,6 +241,9 @@ _bins_chores() {
   local -a subs=(
     'sync:fetch all, fast-forward default branches where nothing can be lost'
     'mise:runtimes pinned, pins agree, pins match the baseline'
+    'vuln:known vulnerabilities in what ships (pnpm audit, dotnet list package)'
+    'hygiene:.env in git, big files, missing lockfile/README, gone branches, old stashes'
+    'stats:commits per week, mine, people, branches, worktrees'
     'status:my launchd jobs\: last run, next run, how it went'
     'help:forklaring (norsk)'
   )
@@ -251,6 +254,9 @@ _bins_chores() {
   case $sub in
     (sync) _arguments '*:only these (dir names):_bins_repos' '(-n --dry-run)'{-n,--dry-run}'[fetch, say what would happen, move nothing]' '--notify[macOS notification when a fetch fails]' ;;
     (mise) _arguments '*:only these (dir names):_bins_repos' '--notify[macOS notification when a repo needs something]' ;;
+    (vuln) _arguments '*:only these (dir names):_bins_repos' ;;
+    (hygiene) _arguments '*:only these (dir names):_bins_repos' ;;
+    (stats) _arguments '*:only these (dir names):_bins_repos' ;;
     (status) _arguments '1::one job in detail\: what it does, what failed, what to do (sync, mise, …):_bins_jobs' '--json[as JSON, for fleet]' ;;
     (help) ;;
   esac

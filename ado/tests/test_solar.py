@@ -122,7 +122,10 @@ def test_infra_in_prod_is_not_the_app_in_prod():
 
 def test_the_tab_groups_by_repo_and_offers_a_fix_only_on_a_failed_run(monkeypatch):
     fleet = load("fleet")
-    monkeypatch.setattr(fleet, "A", lambda: type("A", (), {"project": "Demo"})())
+    ado = type("A", (), {"project": "Demo", "org": "https://x", "where": "x/Demo"})()
+    monkeypatch.setattr(fleet, "A", lambda: ado)
+    monkeypatch.setattr(fleet.wp, "A", lambda: ado)
+    monkeypatch.setattr(fleet.wp, "follows", lambda: {})
     f = Fake()
     f.merge(1, 0), f.run(11, 1, 1, "inProgress", "prod", **OK, prod="pending")
     f.merge(2, 5), f.run(12, 2, 6, build="failed", dev="skipped", staging="skipped", prod="skipped")
@@ -132,7 +135,30 @@ def test_the_tab_groups_by_repo_and_offers_a_fix_only_on_a_failed_run(monkeypatc
     assert text.index("På vei ut") < text.index("prod venter på godkjenning") < text.index("!1") \
         < text.index("Ikke i prod") < text.index("Build and test feilet") < text.index("!2")
     menus = {b.state: [o[0] for o in fleet.solar_menu(b, bs, {})[1]] for b in bs}
-    assert menus == {"failed": ["f", "o"], "waiting": ["o"]}
+    assert menus == {"failed": ["f", "o"], "waiting": ["a", "f", "o"]}
     failed = next(b for b in bs if b.state == "failed")
     assert "finnes allerede" in fleet.solar_menu(failed, bs, {"fleet-run-12": "running"})[1][0][3]
     assert "alt du har merget" in fleet.plain(fleet.solar_lines([], (), 1.0)[0][0])
+
+
+def test_approving_takes_one_stage_and_always_asks(monkeypatch):
+    fleet = load("fleet")
+    monkeypatch.setattr(fleet, "A", lambda: type("A", (), {"project": "Other"})())
+    f = Fake()
+    f.merge(1, 0), f.run(11, 1, 1, "inProgress", "staging", build="succeeded", dev="succeeded", staging="pending", prod="pending")
+    f.recs[11] += [{"id": "cp2", "type": "Checkpoint", "parentId": "prod", "state": "inProgress"},
+                   {"id": "ap2", "type": "Checkpoint.Approval", "parentId": "cp2", "state": "inProgress"}]
+    b, = fleet.so.Solar(f.rest, "https://x", "me").read()[0]
+    sent, answer = [], ["approved"]
+    monkeypatch.setattr(fleet, "rest", lambda path, body=None, method=None, project=None:
+                        sent.append((path, method, project, [x["approvalId"] for x in body])) or {"value": [{"status": answer[0]}]})
+    opts = fleet.solar_menu(b)[1]
+    assert [(k, l) for k, l, _, _ in opts] == [("a", f"godkjenn {PROD}"), ("2", f"godkjenn {STAGING}"), ("o", "åpne kjøringen")]
+    assert all(ask for _, _, _, ask in opts[:2]) and not sent
+    assert "godkjent" in opts[1][2]()
+    assert sent == [("pipelines/approvals", "PATCH", "Demo", ["ap"])]
+    answer[0] = "pending"
+    assert "venter på flere" in opts[0][2]()
+    answer[0] = "rejected"
+    with pytest.raises(RuntimeError):
+        opts[0][2]()

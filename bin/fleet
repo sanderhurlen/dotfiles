@@ -37,9 +37,10 @@
 # default ~/visense), else in the first root. Named for what they work on and their role:
 # fleet-wi-<id>-<role> / fleet-pr-<id>-<role> (fleet-pr-7012-fix, fleet-pr-6966-review), so every
 # agent on a PR or work item shows on its row and goes when it does.
-# Three tabs (1/2/3, or tab for the next): «fleet», the list; «tower», what waits for me — mail and Teams, PR drafts; «solar», my merged
-# PRs that aren't in prod yet, by repo (ado/solar.py). Mail and Teams text is never written to screen.txt/state.json, only counts.
-# TUI: ? what fleet does · 1/2/3 fleet/tower/solar · ↑↓/jk move · enter (or m) actions for the row, starting its agent on top · →/← unfold/fold a map, spec or iteration · o open · a all PRs · ←/→ in the PR list: reviewed PRs · A autopilot · J launchd jobs · r refresh · q quit
+# Three tabs (1/2/3, or tab for the next) and one only 4 opens: «fleet», the list; «tower», what waits for me — mail and Teams, PR drafts; «solar», my merged
+# PRs that aren't in prod yet, by repo (ado/solar.py), approved from there; «chores» (4), my launchd jobs, the audits
+# (`chores vuln|hygiene`) and how each repo stands. Mail and Teams text is never written to screen.txt/state.json, only counts.
+# TUI: ? what fleet does · 1/2/3/4 fleet/tower/solar/chores · ↑↓/jk move · enter (or m) actions for the row, starting its agent on top · →/← unfold/fold a map, spec or iteration · o open · a all PRs · ←/→ in the PR list: reviewed PRs · A autopilot · J launchd jobs · r refresh · q quit
 
 import argparse
 import concurrent.futures
@@ -79,7 +80,9 @@ STATES = ("Doing", "To Do")
 OLD = 45  # days: a work item assigned to me longer than this loses me as assignee (Released); taking it back restarts the clock
 REFRESH = 15  # seconds between data refreshes
 SOLAR = 60    # seconds between solar's: merged PRs, their runs
+CHORES = 60   # seconds between reads of the launchd jobs and chores.json
 TABS = ("fleet", "tower", "solar")  # in the order the tab key takes them
+ALL_TABS = TABS + ("chores",)  # by number; chores is only reached by its own
 SKIP = "--dangerously-skip-permissions"  # every agent fleet starts, and every one dispatched from agent view
 WRITE = 15    # seconds between state file writes
 RECEIPT = 5   # seconds the bottom line shows how what I did went, before the keys are back
@@ -2948,7 +2951,7 @@ def turn_menu(x, pilot=None, agents_=None, snap=None):
 
 
 # ── solar ───────────────────────────────────────────────────────────────────
-# The third tab: my merged PRs until they're in prod, by repo. ado/solar.py reads them; nothing is approved from here.
+# The third tab: my merged PRs until they're in prod, by repo. ado/solar.py reads them.
 
 
 def solar_says(b):
@@ -2998,6 +3001,24 @@ def solar_fix(b):
     return wp.fix(wp.Run(b.run.raw))
 
 
+def solar_approve(b, stage):
+    """Approves what one stage of the run waits for; the other stages stay."""
+    res = rest("pipelines/approvals", [{"approvalId": i, "status": "approved", "comment": ""} for i in b.run.approvals[stage]],
+               "PATCH", project=b.project)
+    left = [x.get("status") for x in res.get("value") or [] if x.get("status") != "approved"]
+    if left and set(left) != {"pending"}:
+        raise RuntimeError(f"{stage} ble ikke godkjent: {left[0]}")
+    return f"✓ {rname(b.repo)}: {stage} " + ("godkjent av deg, venter på flere" if left else "godkjent")
+
+
+def solar_follow(b):
+    """`wp follow` on the run: a notification when it waits for approval or finishes. Again: stop."""
+    r = wp.Run(b.run.raw)
+    r.approvals = [i for ids in b.run.approvals.values() for i in ids]
+    wp.stages(r)  # what it waits for now, so that isn't news
+    return f"◉ følger {r.pipeline} {r.number}" if wp.follow(r) else f"✓ følger ikke {r.pipeline} {r.number} lenger"
+
+
 def solar_menu(x, batches=(), agents_=None):
     """Like menu(), for a row in the solar tab."""
     see = lambda url: lambda: subprocess.run(["open", url]) and ""
@@ -3006,8 +3027,18 @@ def solar_menu(x, batches=(), agents_=None):
         return (f"!{x.id} {x.title[:50]}", [("o", "åpne PR-en", see(x.url), False),
                                             *([("k", f"åpne kjøringen (#{run.id})", see(run.url), False)] if run else [])])
     opts = [("o", "åpne kjøringen" if x.run else "åpne PR-en", see(x.url), False)]
-    # wp.fix reads the run in wp's own project, and only a finished one
-    if x.state == "failed" and x.run.result in ("failed", "partiallySucceeded") and x.project.lower() == A().project.lower():
+    here = x.project.lower() == A().project.lower()  # wp's fix and follow read the run in wp's own project
+    if x.run and x.run.status != "completed" and here:
+        on = wp.key(wp.Run(x.run.raw)) in wp.follows()
+        opts.insert(0, ("f", "slutt å følge kjøringen" if on else "følg: varsle når den venter eller er ferdig",
+                        lambda: solar_follow(x), False))
+    if x.state == "waiting":  # nearest prod first, as the row says; always asks, since enter twice takes the top one
+        prs = f"{len(x.prs)} PR{'er' if len(x.prs) > 1 else ''}"
+        stages = sorted(x.run.approvals, key=lambda n: -so.RANK[so.env(n)])
+        opts[:0] = [("a" if n == 1 else str(n), f"godkjenn {st}", lambda st=st: solar_approve(x, st),
+                     f"godkjenn {st} for {rname(x.repo)} (#{x.run.id}, {prs})?") for n, st in enumerate(stages[:9], 1)]
+    # only a finished run can be fixed
+    if x.state == "failed" and x.run.result in ("failed", "partiallySucceeded") and here:
         old = next((n for n in agents_ or {} if n.startswith(f"fleet-run-{x.run.id}")), None)
         opts.insert(0, ("f", "start fix-agent: finn årsaken, lag PR", lambda: solar_fix(x),
                         f"{old} finnes allerede ({agents_[old]}) — start ny?" if old else False))
@@ -3020,6 +3051,181 @@ def solar_json(batches):
              "failedStages": b.run.failed if b.run else [],
              "pullRequests": [{"id": p.id, "title": p.title, "url": p.url, "merged": p.merged.isoformat()} for p in b.prs]}
             for b in batches]
+
+
+# ── chores ──────────────────────────────────────────────────────────────────
+# The fourth tab, only by its number: the launchd jobs, the audits I start myself, and every repo with what the
+# last runs said about it. All of it is read from `chores status` and chores.json; the runs are bin/chores.
+
+CHORES_BIN = os.path.join(os.path.dirname(WI), "chores")
+AUDIT = {"vuln": ("sårbarheter", "kjente sårbarheter i pakkene som går i produksjon"),
+         "hygiene": ("hygiene", ".env i git, store filer, døde brancher, gamle stasher")}
+STATS_AGE = 3600  # seconds the stats keep before opening the tab reads them again
+ATTENTION = ("missed", "warn", "fail", "unloaded")  # job states that count in the bottom line
+FINDS = (("sync", "sync"), ("vuln", "sårbarheter"), ("hygiene", "hygiene"), ("mise", "pins"))
+WORST = {"fail": 3, "bad": 3, "missing": 2, "warn": 2, "held": 2}  # a repo row's status → how much it matters
+_running = {}  # {(kind, repo | None): Popen}
+
+
+class Job:
+    def __init__(self, j):
+        self.j, self.key, self.url = j, f"chores-job-{j['name']}", None
+
+
+class Audit:
+    def __init__(self, kind, got):
+        self.kind, self.got, self.key, self.url = kind, got, f"chores-audit-{kind}", None
+
+
+class Repo:
+    """A clone under the roots, with its row from each kind of run."""
+    def __init__(self, name, path, rows):
+        self.name, self.path, self.rows, self.key = name, path, rows, f"chores-repo-{path}"
+        self.stats = rows.get("stats") or {}
+        self.url = self.stats.get("url")
+
+    @property
+    def worst(self):
+        """3 bad, 2 needs me, 1 only something to tidy, 0 nothing."""
+        return max((1 if k == "hygiene" and self.rows[k]["status"] == "warn" else WORST.get(self.rows[k]["status"], 0)
+                    for k, _ in FINDS if k in self.rows), default=0)
+
+
+def audit_log(kind):
+    return os.path.join(OUT, f"chores-{kind}.log")
+
+
+def audit(kind, repo=None):
+    """Starts `chores <kind> [repo]` on its own, so it goes on when fleet closes; the row says it runs."""
+    if any(k == kind and (r is None or repo is None or r == repo) for k, r in _running):
+        raise RuntimeError(f"{kind} kjører allerede")
+    os.makedirs(OUT, exist_ok=True)
+    with open(audit_log(kind), "w") as log:
+        _running[kind, repo] = subprocess.Popen([CHORES_BIN, kind, *([repo] if repo else [])], stdin=subprocess.DEVNULL,
+                                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    return ""
+
+
+def audits_done():
+    """(how many ended since last time, [what went wrong])"""
+    done = [(k, p) for k, p in list(_running.items()) if p.poll() is not None]
+    bad = []
+    for k, p in done:
+        del _running[k]
+        if p.returncode:
+            said = [l.strip() for l in chores.tail(audit_log(k[0])) if l.strip()]
+            bad.append(f"✗ chores {k[0]}: {said[-1] if said else f'exit {p.returncode}'}")
+    return len(done), bad
+
+
+def read_chores():
+    """(jobs, audits, repos) for the tab: the repos most worked in first."""
+    state = chores.load_state()
+    by = {kind: {r["path"]: r for r in v["repos"]} for kind, v in state.items()}
+    repos = [Repo(n, d, {k: rows[d] for k, rows in by.items() if d in rows}) for n, d in chores.repos([])]
+    repos.sort(key=lambda r: (-r.stats.get("commits30", 0), -(r.stats.get("last") or 0), r.name.lower()))
+    return [Job(j) for j in chores.status()], [Audit(k, state.get(k)) for k in AUDIT], repos
+
+
+def stats_old():
+    at = (chores.load_state().get("stats") or {}).get("at")
+    return not at or time.time() - datetime.datetime.fromisoformat(at).timestamp() > STATS_AGE
+
+
+def running(kind, repo=None):
+    """Whether that run is on, for all repos or (given one) for it."""
+    return (kind, None) in _running or repo is not None and (kind, repo) in _running
+
+
+def repo_chips(r):
+    """What the last runs found, in as few words as they go in."""
+    out = []
+    add = lambda text, tone: out.append((f"  {text}", tone))
+    st = lambda k: (r.rows.get(k) or {}).get("status")
+    if st("sync") in ("held", "fail"):
+        add("holdt igjen" if st("sync") == "held" else "fetch feilet", "yellow" if st("sync") == "held" else "red")
+    v = r.rows.get("vuln") or {}
+    if (n := v.get("counts")) and v["status"] in ("bad", "warn"):
+        hot = [f"{n[s]} {chores.SEV_NAME[s]}" for s in ("critical", "high") if s in n]
+        add("☣ " + (" ".join(hot) or f"{sum(n.values())} moderat/lav"), "red" if hot else "yellow")
+    if v.get("failed"):
+        add("☣ ikke sjekket", "yellow")
+    if st("hygiene") in ("bad", "warn"):
+        n = len(r.rows["hygiene"]["findings"])
+        add(f"rydd {n}", "red" if st("hygiene") == "bad" else "dim")
+    if st("mise") in ("warn", "missing"):
+        add("pins", "yellow")
+    return out
+
+
+def chores_lines(jobs, audits, repos, open_=(), at=0.0, error=""):
+    """[(parts, row | None)] for the tab, like lines()."""
+    out = [([("⚠ ", "yellow"), (error, "yellow")], None)] if error else []
+    if not at:
+        return out or [([("  henter …", "dim")], None)]
+    tone = {"ok": "green", "running": "run", "fail": "red", "never": "dim"}
+    out.append((section("jobs", "Jobber", len(jobs), "launchd"), None))
+    w = max([len(j.j["name"].removeprefix("chores-")) for j in jobs] + [len(AUDIT[x.kind][0]) for x in audits] + [0])
+    for x in jobs:
+        j = x.j
+        out.append(([(f"  {chores.MARK[j['status']]} ", tone.get(j["status"], "yellow")),
+                     (j["name"].removeprefix("chores-").ljust(w), None), (f"  {j['every']} · {chores.line(j)}", "flex-dim")], x))
+    out += [([], None), (section("audits", "Auditer", len(audits), "enter kjører"), None)]
+    for x in audits:
+        on, rows = running(x.kind), (x.got or {}).get("repos") or []
+        worst = max((WORST.get(r["status"], 0) for r in rows), default=0)
+        icon, t = ("▶", "run") if on else ("·", "dim") if not x.got else ("✗", "red") if worst > 2 else ("⚠", "yellow") if worst else ("✓", "green")
+        said = "kjører …" if on else f"{AUDIT[x.kind][1]} · aldri kjørt" if not x.got else \
+            f"sist {chores.rel(x.got['at'])} · {chores.summary(x.kind, rows)}"
+        out.append(([(f"  {icon} ", t), (AUDIT[x.kind][0].ljust(w), None), (f"  {said}", "flex-dim")], x))
+    st = [r.stats for r in repos if r.stats]
+    note = f"{sum(s['commits30'] for s in st)} commits siste 30d, {sum(s['mine30'] for s in st)} mine · " \
+           f"{sum(s['commits30'] > 0 for s in st)} aktive · uke for uke, {chores.WEEKS} uker" if st else "henter statistikk …"
+    out += [([], None), (section("repos", "Repoer", len(repos), note), None)]
+    w = max((len(rname(r.name)) for r in repos), default=0)
+    for r in repos:
+        s = r.stats
+        on = any(running(k, r.name) for k in ("sync", "mise", *AUDIT))
+        icon, t = ("▶", "run") if on else (("✓", "green"), ("○", "dim"), ("⚠", "yellow"), ("✗", "red"))[r.worst]
+        last = s.get("last") and datetime.datetime.fromtimestamp(s["last"], datetime.timezone.utc)
+        parts = [(f"  {icon} ", t), (rname(r.name).ljust(w), hue(r.name, False)),
+                 (f"  {chores.spark(s['weeks']) if s else ' ' * chores.WEEKS}", "cyan"),
+                 (f"  {s.get('commits30') or '–':>4}", None if s.get("commits30") else "dim"),
+                 (f"  {ago(last) if last else '':>4}", "dim")]
+        out.append((parts + repo_chips(r), r))
+        if r.key in open_:
+            tell = [(label, r.rows[k].get("text") or " · ".join(r.rows[k].get("findings") or []) or "ok")
+                    for k, label in FINDS if k in r.rows]
+            if s:
+                tell.append(("tall", f"{s['mine30']} av {s['commits30']} commits mine siste 30d · {s['people']} personer siste "
+                                     f"{chores.WEEKS} uker · {s['branches']} lokale brancher · {s['worktrees']} worktrees"))
+            out += [([(f"      {label:<12} ", "dim"), (text, "flex-dim")], None) for label, text in tell]
+    return out
+
+
+def chores_menu(x):
+    """Like menu(), for a row in the chores tab."""
+    less = lambda argv: subprocess.run(argv) and ""
+    if isinstance(x, Job):
+        return job_menu(x.j)
+    if isinstance(x, Audit):
+        return (f"{AUDIT[x.kind][0]}: {AUDIT[x.kind][1]}", [
+            ("k", "kjør for alle repoene", lambda: audit(x.kind), False),
+            *([("l", "siste utskrift", lambda: less(["less", "-R", audit_log(x.kind)]), "shell")]
+              if os.path.exists(audit_log(x.kind)) else [])])
+
+    def every():
+        for k in ("mise", *AUDIT):
+            if not running(k, x.name):
+                audit(k, x.name)
+        return ""
+    return (x.name, [
+        ("a", "kjør alle auditene for repoet", every, False),
+        *[(k[0], f"bare {name}", lambda k=k: audit(k, x.name), False) for k, (name, _) in AUDIT.items()],
+        ("p", "bare pins (`chores mise`)", lambda: audit("mise", x.name), False),
+        ("s", "sync: fetch, og fast-forward når ingenting kan gå tapt", lambda: audit("sync", x.name), False),
+        ("c", "VS Code", lambda: open_code(x.path, x.path), False),
+        *([("o", "åpne i nettleseren", lambda: subprocess.run(["open", x.url]) and "", False)] if x.url else [])])
 
 
 def status_menu(w):
@@ -3054,13 +3260,14 @@ TONES = {"green": ((114, 2), None, ""), "red": ((203, 1), None, ""), "yellow": (
          **{f"H{i}": (c, None, "") for i, c in enumerate(_HUES)}}
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 ANIM, SEA_W = 3, 13
-SAILS = {"fleet": "⛵", "tower": "🗼", "solar": "🔅"}  # what crosses the title's sea, per tab; each two cells wide
+SAILS = {"fleet": "⛵", "tower": "🗼", "solar": "🔅", "chores": "🧽"}  # what crosses the title's sea, per tab; each two cells wide
 # the title's sea (trough → crest) and the glint over the name (its last colour is the name's at rest), per tab
 SEAS = {"fleet": ((24, 25, 31, 32, 38, 39, 45, 81), (231, 195, 159, 123, 117, 81)),       # blue
         "tower": ((54, 55, 91, 92, 98, 99, 135, 177), (231, 225, 219, 213, 177, 141)),    # purple
-        "solar": ((94, 130, 166, 172, 208, 214, 215, 220), (231, 230, 229, 222, 215, 208))}  # orange
+        "solar": ((94, 130, 166, 172, 208, 214, 215, 220), (231, 230, 229, 222, 215, 208)),  # orange
+        "chores": ((238, 240, 242, 244, 246, 248, 250, 252), (231, 255, 254, 252, 250, 248))}  # grey
 SECTION = {"urgent": "red", "ready": "green", "wait": "yellow", "work": "yellow", "review": "magenta", "mine": "green", "warn": "yellow", "orphan": "red",
-           "moving": "cyan", "short": "red"}
+           "moving": "cyan", "short": "red", "jobs": "cyan", "audits": "magenta", "repos": "green"}
 
 
 REPO_PREFIX = "visense-"  # every repo has it; the list shows the rest
@@ -3700,7 +3907,7 @@ def tui(scr, a, engine):
         the waves roll and a glint sweeps over the name once. t stands still in between. Returns the x after it."""
         if not rich:
             put(0, 0, f" {SAILS[tab]} {tab} ", w - 1, look("b-title"))
-            return 10
+            return len(tab) + 5
         sea, (waves, shine) = SEA_W, SEAS[tab]
         boat = 1 + (int(t * 3) % (sea - 3) if sailing else round((math.sin(t * 0.5) + 1) / 2 * (sea - 4)))
         x = 1
@@ -3714,11 +3921,11 @@ def tui(scr, a, engine):
                 ink(waves[min(len(waves) - 1, int((ph + 1) / 2 * len(waves)))]))
             x += 1
         x += 1
-        glint = (t - fresh) * 4 - 1  # passes the five letters in ~1.5 s, then rests
+        glint = (t - fresh) * 4 - 1  # passes the letters in ~1.5 s, then rests
         for i, ch in enumerate(tab):
             d = abs(i - glint)
             put(0, x + i, ch, w - 1 - x - i, ink(shine[min(len(shine) - 1, int(d))], True))
-        return x + 5
+        return x + len(tab)
 
     snap = Snapshot()
     lock, wake = threading.Lock(), threading.Event()
@@ -3730,6 +3937,7 @@ def tui(scr, a, engine):
     loading = True
     tab, saved = "fleet", {}  # one of TABS; the other tabs' (key, sel, top)
     sun, sun_wake = ([], [], 0.0), threading.Event()  # solar: (batches, errors, when read)
+    house, house_wake = (([], [], []), 0.0, ""), threading.Event()  # chores: (read_chores(), when, error)
     inn, inn_at = innboks.Innboks(), 0.0  # tower's mail and Teams, read every second
     pilot = Pilot(on=not a.no_autopilot)
     if pilot.error:
@@ -3743,6 +3951,10 @@ def tui(scr, a, engine):
         saved[tab] = (key, sel, top)
         tab = to
         key, sel, top = saved.get(to, (None, 0, 0))
+        if to == "chores":
+            if stats_old() and not running("stats"):
+                audit("stats")
+            house_wake.set()
 
     def loader():
         nonlocal snap, loading
@@ -3776,7 +3988,18 @@ def tui(scr, a, engine):
             sun_wake.wait(SOLAR)
             sun_wake.clear()
 
+    def keeper():
+        nonlocal house
+        while True:
+            try:
+                house = (read_chores(), time.time(), "")
+            except (Exception, SystemExit) as e:  # keep what was read
+                house = (house[0], house[1], f"chores: {e}")
+            house_wake.wait(CHORES)
+            house_wake.clear()
+
     threading.Thread(target=loader, daemon=True).start()
+    threading.Thread(target=keeper, daemon=True).start()
     threading.Thread(target=sunrise, daemon=True).start()
     on_screen = []  # titles(), read every second
     auto, wanted, cur = set(), set(), None  # see follow()
@@ -3812,6 +4035,10 @@ def tui(scr, a, engine):
         except RuntimeError as e:
             msg, err = str(e), True
         wake.set()
+        if tab == "solar":  # an approval: the run takes a moment to move on
+            threading.Timer(3, sun_wake.set).start()
+        elif tab == "chores":
+            house_wake.set()
 
     seen = None  # agent states at the last snapshot, for notifications
     ev, pend = Events(), []  # hook events; those of a session the list doesn't know yet, waiting for it
@@ -3870,9 +4097,13 @@ def tui(scr, a, engine):
             inside = {getattr(getattr(cur, a_, None), "id", None) for a_ in ("parent", "iteration")}
             open_, auto = follow(open_, auto, wanted, want, inside)
             wanted = want
-        sun_ = sun  # the same one for this frame
+        ended, bad = audits_done()
+        if ended:
+            house_wake.set()
+        results += bad
+        sun_, house_ = sun, house  # the same ones for this frame
         ls = turn_lines(turn, open_) if tab == "tower" else solar_lines(*sun_) if tab == "solar" else \
-            lines(s, a.all, open_, a.reviewed)
+            chores_lines(*house_[0], open_, *house_[1:]) if tab == "chores" else lines(s, a.all, open_, a.reviewed)
         rows = [x for _, x in ls if x is not None]
         keys_ = [x.key for x in rows]
         sel = keys_.index(key) if key in keys_ else max(0, min(sel, len(rows) - 1))
@@ -3939,9 +4170,12 @@ def tui(scr, a, engine):
                 put(by + n, bx + 3, "↵" if n == 1 else k_, 1, pal["yellow"] | curses.A_BOLD)
         out_ = sum(len(b.prs) for b in sun_[0])
         count = {"tower": turn.n, "solar": out_}
-        tabs = " · ".join(f"{n} {t}" + (f" ({count[t]})" if count.get(t) else "") for n, t in enumerate(TABS, 1) if t != tab)
+        if n := sum(x.j["status"] in ATTENTION for x in house_[0][0]):
+            count["chores"] = f"⚠{n}"
+        tabs = " · ".join(f"{n} {t}" + (f" ({count[t]})" if count.get(t) else "") for n, t in enumerate(ALL_TABS, 1) if t != tab)
         keys = f"{tabs} · ↑↓ flytt · enter valg · o åpne · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "tower" else \
             f"{tabs} · ↑↓ flytt · enter valg · o åpne · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "solar" else \
+            f"{tabs} · ↑↓ flytt · enter valg · →/← fold ut/inn repo · o åpne · ? hjelp · r oppdater · q avslutt" if tab == "chores" else \
             f"{tabs} · ↑↓ flytt · enter valg · →/← fold ut/inn kart/spec/iterasjon · o åpne · a {'mine' if a.all else 'alle'} PRer · A autopilot · J jobber · ? hjelp · r oppdater · q avslutt" \
                f"  ·  {short(OUT)}/screen.txt"
         if edit:
@@ -4034,10 +4268,10 @@ def tui(scr, a, engine):
         elif k in (ord("G"), curses.KEY_END):
             sel = len(rows) - 1
         elif k == 9:
-            switch(TABS[(TABS.index(tab) + 1) % len(TABS)])
+            switch(TABS[(TABS.index(tab) + 1) % len(TABS)] if tab in TABS else TABS[0])
             continue
-        elif ord("1") <= k < ord("1") + len(TABS):
-            switch(TABS[k - ord("1")])
+        elif ord("1") <= k < ord("1") + len(ALL_TABS):
+            switch(ALL_TABS[k - ord("1")])
             continue
         elif k == ord("a") and tab == "fleet":
             a.all = not a.all
@@ -4045,6 +4279,7 @@ def tui(scr, a, engine):
         elif k == ord("r"):
             wake.set()
             sun_wake.set()
+            house_wake.set()
         elif k == ord("J"):
             try:
                 pop = jobs_menu()
@@ -4076,6 +4311,14 @@ def tui(scr, a, engine):
             if k in (10, 13, curses.KEY_ENTER, ord("m")):
                 pop = solar_menu(cur, sun_[0], s.agents)
             elif k == ord("o"):
+                act(lambda: subprocess.run(["open", cur.url]) and "")
+        elif tab == "chores":
+            if k in (10, 13, curses.KEY_ENTER, ord("m")):
+                pop = chores_menu(cur)
+            elif isinstance(cur, Repo) and k in (ord(" "), curses.KEY_RIGHT, curses.KEY_LEFT, ord("h"), ord("l")):
+                unfold = k in (curses.KEY_RIGHT, ord("l")) or k == ord(" ") and cur.key not in open_
+                open_ = open_ | {cur.key} if unfold else open_ - {cur.key}
+            elif k == ord("o") and cur.url:
                 act(lambda: subprocess.run(["open", cur.url]) and "")
         elif isinstance(cur, (ReviewHeader, Review, Group)) and k in (curses.KEY_LEFT, curses.KEY_RIGHT, ord("h"), ord("l")):
             a.reviewed = not a.reviewed  # same snapshot, the other side of the PR list; the row may be gone there
@@ -4327,12 +4570,12 @@ GUIDE = """\
   Rydder   worktrees, brancher og agenter når work itemet er Done eller PR-en er borte
   Varsler  når en agent trenger meg (med én gang), eller har ventet et minutt etter runden — med det den sa (hooks);
            ikke når jeg har økta foran meg i Ghostty;
-           holder macen våken; viser launchd-jobbene (J)
+           holder macen våken; viser launchd-jobbene og tilstanden til repoene (4)
   Deler    lista med Claude (screen.txt, state.json) og Raycast (menylinje, Fleet-lista)
 
 {b}ORG{r}  {org} (alle prosjekter)
 
-{b}TOWER{r}  {d}(1 fleet, 2 tower, 3 solar, tab tar neste: fleet, lista under, tower, mail, Teams og utkast som venter på meg, og solar; navnet i toppen sier hvor jeg er){r}
+{b}TOWER{r}  {d}(1 fleet, 2 tower, 3 solar, 4 chores; tab tar neste av de tre første: fleet, lista under, tower, mail, Teams og utkast som venter på meg, og solar; navnet i toppen sier hvor jeg er){r}
   Haster         det triagen til tower sier haster, mail og Teams
   Utkast         klare til å gå gjennom: ✉ mail, ◆ Teams, ⇄ PR (review eller svar i trådene mine)
   Du må svare    ✉ mail og ◆ Teams der noen venter på deg og utkastet mangler, skrives eller feilet
@@ -4354,7 +4597,18 @@ GUIDE = """\
   En rad er en kjøring, med PR-ene som går ut med den under. En PR er ute når en kjøring som har commiten er i prod,
   også en senere enn sin egen; da forsvinner den. Venter flere kjøringer, vises den som er kommet lengst, så den nyeste.
   Miljøet leses av navnet på steget («Deploy to Staging»). Repoer uten slike steg vises ikke.
-  enter          o åpne kjøringen/PR-en (k kjøringen fra en PR) · f fix-agent på en som feilet. Godkjennes i `wp`/ADO.
+  enter          o åpne kjøringen/PR-en (k kjøringen fra en PR) · f fix-agent på en som feilet
+                 venter den: a godkjenn steget (2–9: de andre stegene som venter), spør alltid først ·
+                 underveis: f følg (`wp follow`: varsel når den venter på godkjenning eller er ferdig), igjen: slutt
+
+{b}CHORES{r}  {d}(bare med 4, ikke tab; ⚠n i bunnlinja er jobber som er forfalt, feilet eller trenger deg){r}
+  Jobber         launchd-jobbene (samme som J): enter → i hva den gjør og hva som feilet · k kjør nå · l loggen
+  Auditer        sårbarheter (`chores vuln`) og hygiene (`chores hygiene`): enter → k kjør for alle repoene. Går i
+                 bakgrunnen, også når fleet lukkes. Ingenting rettes.
+  Repoer         mest aktive først: commits per uke i 12 uker, commits siste 30d, siste commit, så funnene:
+                 holdt igjen/fetch feilet (sync) · ☣ sårbarheter · rydd (hygiene) · pins (mise). →/← viser dem i ord
+                 enter → a alle auditene · v/h/p bare én · s sync · c VS Code · o nettleser
+                 Tallene er fra default branch på origin, og leses på nytt når fanen åpnes og de er over en time gamle.
 
 {b}FLEET, LISTA{r}
   Work items   tildelt meg, state To Do eller Doing. Doing først (●, To Do ○), så ▸/▾ på kart/spec. Tickets: ○ ledig ▶ tatt ⏸ blokkert ✓ done.

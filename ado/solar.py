@@ -51,11 +51,13 @@ class Run:
         self.failed = [n for n, _, s in self.stages if s in BAD]
         self.active = [n for n, _, s in self.stages if s == "inProgress"]
         self.waiting, self.since = [], None  # stages waiting for approval, and since when
+        self.approvals = {}  # {stage waiting: [approval ids]}: the checkpoint record's id is the approval's
         for r in records:
             if r["type"] == "Checkpoint.Approval" and r.get("state") != "completed" and self.status != "completed":
                 st = by_id.get((by_id.get(r.get("parentId")) or {}).get("parentId"))
                 if st:
                     self.waiting.append(st["name"])
+                    self.approvals.setdefault(st["name"], []).append(r["id"])
         self.denied = any(r["type"] == "Checkpoint.Approval" and r.get("state") == "completed"
                           and r.get("result") != "succeeded" for r in records)  # said no to, or left until it expired
         if self.waiting:

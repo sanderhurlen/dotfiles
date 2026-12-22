@@ -9,6 +9,10 @@
 #   chores mise [repo…]      is each runtime the repo needs pinned (mise, .nvmrc, global.json,
 #                            packageManager, engines, …), do the pins agree, and do they
 #                            match the baseline in ~/.config/fleet/config.toml [chores]
+#   chores vuln [repo…]      known vulnerabilities in what ships: pnpm audit --prod, dotnet list package
+#   chores hygiene [repo…]   .env in git, big files, missing lockfile/README/CLAUDE.md, gone branches,
+#                            old stashes, dead worktrees, a checkout with its files deleted
+#   chores stats [repo…]     commits per week, how many are mine, people, branches, worktrees
 #   chores status [--json]   every launchd job of mine (com.sanderhurlen.*): when it last
 #                            ran, when it runs next, and how it went
 #   chores status <job>      one job: what it does, what failed last time, what to do about it
@@ -16,11 +20,13 @@
 #
 # -n: sync only fetches and says what it would do. --notify: macOS notification when
 # something needs me (for launchd, chores/install.sh). Each run's result goes to
-# ~/.cache/fleet/chores.json, so fleet and Claude sessions can read it.
+# ~/.cache/fleet/chores.json, so fleet (tab 4) and Claude sessions can read it; a run on
+# some repos replaces only their rows in the last full one.
 
 import argparse
 import concurrent.futures
 import datetime
+import fcntl
 import glob
 import json
 import os
@@ -93,18 +99,35 @@ def repos(names):
     return out
 
 
-def save(kind, rows):
-    os.makedirs(OUT, exist_ok=True)
+def load_state():
+    """chores.json: {kind: {at, repos: [row]}}, {} when there is none."""
     try:
         with open(STATE) as f:
-            state = json.load(f)
+            return json.load(f)
     except (OSError, ValueError):
-        state = {}
-    state[kind] = {"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "repos": rows}
-    tmp = STATE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(state, f, indent=1, ensure_ascii=False)
-    os.replace(tmp, STATE)
+        return {}
+
+
+def save(kind, rows, part=False, text=None):
+    """Keep a run's rows. part: a run on some repos — their rows replace those of the last full run, which keeps
+    its time (it's what says when a job last ran); without a full run there is nothing to put them in.
+    text: how it went, for a run that isn't about repos (wp upkeep)."""
+    os.makedirs(OUT, exist_ok=True)
+    rows = [{k: strip(v) if k == "text" else v for k, v in r.items()} for r in rows]
+    with open(STATE + ".lock", "w") as lock:  # fleet may run several at once
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load_state()
+        if part:
+            if kind not in state:
+                return
+            new = {r["path"]: r for r in rows}
+            state[kind]["repos"] = [new.pop(r["path"], r) for r in state[kind]["repos"]] + list(new.values())
+        else:
+            state[kind] = {"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "repos": rows} | ({"text": text} if text else {})
+        tmp = STATE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(state, f, indent=1, ensure_ascii=False)
+        os.replace(tmp, STATE)
 
 
 def notify(subtitle, text):
@@ -113,8 +136,8 @@ def notify(subtitle, text):
     subprocess.run(["osascript", "-e", script, subtitle, text], capture_output=True)
 
 
-def parallel(fn, items):
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+def parallel(fn, items, n=8):
+    with concurrent.futures.ThreadPoolExecutor(n) as pool:
         return list(pool.map(fn, items))
 
 
@@ -292,8 +315,8 @@ def cmd_sync(a):
     print_rows(rows, {"ok": green("✓"), "info": cyan("→"), "held": yellow("⚠"), "fail": red("✗"), "local": dim("·")})
     held, fail = [r for r in rows if r["status"] == "held"], [r for r in rows if r["status"] == "fail"]
     print(dim(f"\n{len(rows)} repoer · {len(held)} holdt igjen · {len(fail)} feilet"))
-    if not a.dry_run and not a.repos:
-        save("sync", [{k: v for k, v in r.items() if k != "text"} | {"text": strip(r["text"])} for r in rows])
+    if not a.dry_run:
+        save("sync", rows, bool(a.repos))
     if a.notify and fail:
         notify(f"sync: {len(fail)} feilet", ", ".join(r["repo"] for r in fail))
 
@@ -463,10 +486,200 @@ def cmd_mise(a):
     bad = [r for r in rows if r["status"] in ("warn", "missing")]
     base = " ".join(f"{k} {v}" for k, v in cfg["baseline"].items()) or "ingen ([chores.baseline])"
     print(dim(f"\n{len(rows)} repoer · {len(bad)} trenger noe · baseline: {base}"))
-    if not a.repos:
-        save("mise", [{k: v for k, v in r.items() if k != "text"} for r in rows])
+    save("mise", rows, bool(a.repos))
     if a.notify and bad:
         notify(f"mise: {len(bad)} repoer trenger noe", ", ".join(r["repo"] for r in bad))
+
+
+# ── vuln ────────────────────────────────────────────────────────────────────
+# Known vulnerabilities in the packages that ship. Status: ok, warn (moderate/low), bad (critical/high),
+# none (no lockfile or solution to read), fail (the check couldn't run: never the same as ok).
+
+SEVERITY = ("critical", "high", "moderate", "low")
+SEV_NAME = {"critical": "kritisk", "high": "høy", "moderate": "moderat", "low": "lav"}
+
+
+def tracked(d, rx):
+    """Tracked paths matching rx, shallowest first."""
+    return sorted((f for f in out(d, "ls-files").splitlines() if re.search(rx, f)), key=lambda f: (f.count("/"), f))
+
+
+def run_json(argv, cwd):
+    """The JSON a tool prints; RuntimeError with its own words when it prints none. Exit code says nothing here:
+    pnpm audit exits 1 when it finds something."""
+    try:
+        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("tidsavbrudd")
+    except OSError as e:
+        raise RuntimeError(str(e))
+    try:
+        got = json.loads(p.stdout)
+    except ValueError:
+        got = None
+    if not isinstance(got, dict):
+        said = [l.strip() for l in (p.stderr or p.stdout).splitlines() if l.strip()]
+        raise RuntimeError(f"{argv[0]}: {said[0][:160] if said else f'exit {p.returncode}'}")
+    return got
+
+
+def pnpm_vulns(d):
+    """{(severity, package, advisory)} of a dir with pnpm-lock.yaml, production dependencies only."""
+    got = run_json(["pnpm", "audit", "--json", "--prod"], d)
+    if "advisories" not in got:
+        raise RuntimeError(f"pnpm: {(got.get('error') or {}).get('message') or 'uventet svar'}")
+    return {(a["severity"], a["module_name"], a.get("github_advisory_id") or str(a["id"])) for a in got["advisories"].values()}
+
+
+def dotnet_vulns(path):
+    """The same of a solution, transitive packages too. Run from /: the repo's global.json may ask for an SDK that isn't here."""
+    got = run_json(["dotnet", "list", path, "package", "--vulnerable", "--include-transitive", "--format", "json"], "/")
+    if bad := [p.get("text", "") for p in got.get("problems") or [] if p.get("level") == "error"]:
+        raise RuntimeError(f"dotnet: {bad[0][:160]}")
+    return {(v["severity"].lower(), p["id"], v["advisoryurl"].rsplit("/", 1)[-1])
+            for pr in got.get("projects") or [] for f in pr.get("frameworks") or []
+            for p in (f.get("topLevelPackages") or []) + (f.get("transitivePackages") or []) for v in p.get("vulnerabilities") or []}
+
+
+def vuln_one(repo):
+    name, d = repo
+    row = {"repo": name, "path": d}
+    files = tracked(d, r"(^|/)pnpm-lock\.yaml$|\.slnx?$")
+    if not files:
+        other = tracked(d, r"(^|/)(package-lock\.json|yarn\.lock|[^/]+\.csproj)$")
+        return row | {"status": "none", "text": dim(f"sjekker ikke {os.path.basename(other[0])}" if other else "ingen pakker")}
+    found, failed = set(), []
+    for f in files:
+        p = os.path.join(d, f)
+        try:
+            if not os.path.exists(p):
+                raise RuntimeError("er slettet i checkouten")
+            found |= pnpm_vulns(os.path.dirname(p)) if f.endswith(".yaml") else dotnet_vulns(p)
+        except (RuntimeError, KeyError, TypeError) as e:
+            failed.append(f"{os.path.basename(f)}: {e}")
+    counts = {s: n for s in SEVERITY if (n := sum(x[0] == s for x in found))}
+    status = "bad" if counts.keys() & {"critical", "high"} else "fail" if failed else "warn" if counts else "ok"
+    worst = list(dict.fromkeys(p for s in SEVERITY for s_, p, _ in sorted(found) if s_ == s))
+    bits = [" ".join(f"{n} {SEV_NAME[s]}" for s, n in counts.items())] if counts else []
+    if worst:
+        bits.append(", ".join(worst[:4]) + (f" +{len(worst) - 4}" if len(worst) > 4 else ""))
+    text = " · ".join(bits + [red(f) for f in failed]) or dim("ingen kjente")
+    return row | {"status": status, "counts": counts, "packages": worst, "failed": failed, "text": text}
+
+
+# ── hygiene ─────────────────────────────────────────────────────────────────
+# Status: ok, warn (something to tidy), bad (.env in git, or the checkout has lost its files).
+
+BIG = 5  # MB: a tracked file over this
+STASH_DAYS = 30
+
+
+def gone_branches(d):
+    return [l.split("\t")[0] for l in out(d, "for-each-ref", "refs/heads", "--format=%(refname:short)\t%(upstream:track)").splitlines()
+            if l.endswith("[gone]")]
+
+
+def hygiene_one(repo):
+    name, d = repo
+    row = {"repo": name, "path": d}
+    sizes = {}
+    for l in out(d, "ls-tree", "-r", "-l", "HEAD").splitlines():
+        meta, _, f = l.partition("\t")
+        n = meta.split()[-1]
+        sizes[f.strip('"')] = int(n) if n.isdigit() else 0
+    if not sizes:
+        return row | {"status": "none", "text": dim("ingen commits"), "findings": []}
+    bad, warn = [], []
+    env = [f for f in sizes if re.search(r"(^|/)\.env(\.[\w-]+)*$", f) and not re.search(r"example|sample|template|dist$", f)]
+    if env:
+        bad.append(f"i git: {', '.join(env[:3])}" + (f" +{len(env) - 3}" if len(env) > 3 else ""))
+    deleted = sum(l.startswith(" D") for l in out_raw(d, "status", "--porcelain").splitlines())
+    if deleted > len(sizes) / 2:
+        bad.append(f"checkouten mangler filene sine ({deleted} av {len(sizes)} slettet)")
+    if big := sorted((f for f, n in sizes.items() if n > BIG << 20), key=lambda f: -sizes[f]):
+        warn.append(f"{len(big)} fil{'er' if len(big) > 1 else ''} over {BIG} MB ({os.path.basename(big[0])} {sizes[big[0]] >> 20} MB)")
+    top = {f.lower() for f in sizes if "/" not in f}
+    if "package.json" in top and not top & {"pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock"}:
+        warn.append("ingen lockfile")
+    if not any(f.startswith("readme") for f in top):
+        warn.append("ingen README")
+    if not top & {"claude.md", "agents.md"}:
+        warn.append("ingen CLAUDE.md")
+    if n := len(gone_branches(d)):
+        warn.append(f"{n} branch{'er' if n > 1 else ''} uten upstream")
+    old = [t for t in out(d, "stash", "list", "--format=%ct").split() if time.time() - int(t) > STASH_DAYS * 86400]
+    if old:
+        warn.append(f"{len(old)} stash over {STASH_DAYS}d")
+    if n := sum(l.startswith("prunable") for l in out(d, "worktree", "list", "--porcelain").splitlines()):
+        warn.append(f"{n} døde worktrees")
+    text = " · ".join([red(b) for b in bad] + warn) or dim("ryddig")
+    return row | {"status": "bad" if bad else "warn" if warn else "ok", "findings": bad + warn, "text": text}
+
+
+def out_raw(d, *args):
+    """out() with the first line's leading space kept: porcelain status starts with one."""
+    p = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, env=ENV)
+    return p.stdout if p.returncode == 0 else ""
+
+
+# ── stats ───────────────────────────────────────────────────────────────────
+
+WEEKS = 12
+BARS = "▁▂▃▄▅▆▇█"
+
+
+def spark(ns):
+    """Commits per week as bars; a week without is a dot, so quiet and little look different."""
+    top = max(ns, default=0)
+    return "".join(BARS[min(7, n * 7 // top)] if n else "·" for n in ns)
+
+
+def web_url(remote):
+    """What to open in the browser for a clone's origin, None when it isn't on the web."""
+    if m := re.match(r"git@ssh\.dev\.azure\.com:v3/([^/]+)/([^/]+)/(.+)$", remote):
+        return "https://dev.azure.com/{}/{}/_git/{}".format(*m.groups())
+    if m := re.match(r"git@([^:]+):(.+?)(\.git)?$", remote):
+        return f"https://{m.group(1)}/{m.group(2)}"
+    return re.sub(r"^https://[^/@]+@", "https://", remote) if remote.startswith("https://") else None
+
+
+def stats_one(repo):
+    """What's on origin's default branch (a local one without it), so it doesn't depend on what's checked out."""
+    name, d = repo
+    main = default_branch(d)
+    ref = f"origin/{main}" if main else "HEAD"
+    now, mine = time.time(), out(d, "config", "user.email").lower()
+    weeks, n30, my30, people = [0] * WEEKS, 0, 0, set()
+    for l in out(d, "log", ref, "--no-merges", f"--since={WEEKS * 7} days ago", "--format=%ct\t%ae").splitlines():
+        at, _, who = l.partition("\t")
+        days = (now - int(at)) / 86400
+        weeks[max(0, WEEKS - 1 - max(0, int(days // 7)))] += 1
+        people.add(who.lower())
+        if days < 30:
+            n30 += 1
+            my30 += who.lower() == mine
+    last = out(d, "log", "-1", "--format=%ct", ref)
+    heads = out(d, "for-each-ref", "refs/heads", "--format=%(refname)").splitlines()
+    trees = sum(l.startswith("worktree ") for l in out(d, "worktree", "list", "--porcelain").splitlines())
+    row = {"repo": name, "path": d, "status": "ok", "main": main, "url": web_url(out(d, "remote", "get-url", "origin")),
+           "weeks": weeks, "commits30": n30, "mine30": my30, "people": len(people), "last": int(last) if last else None,
+           "branches": len(heads), "worktrees": max(0, trees - 1)}
+    return row | {"text": f"{spark(weeks)}  {n30:>4} siste 30d ({my30} mine)" + dim(
+        f" · {len(people)} pers · {len(heads)} brancher · {row['worktrees']} worktrees")}
+
+
+# ── the audits' command ─────────────────────────────────────────────────────
+
+# kind: (what runs per repo, how many at once); dotnet takes several cores by itself
+AUDITS = {"vuln": (vuln_one, 3), "hygiene": (hygiene_one, 8), "stats": (stats_one, 8)}
+
+
+def cmd_audit(a):
+    fn, n = AUDITS[a.cmd]
+    rows = parallel(fn, repos(a.repos), n)
+    print_rows(rows, {"ok": green("✓"), "warn": yellow("⚠"), "bad": red("✗"), "fail": red("?"), "none": dim("·")})
+    print(dim(f"\n{summary(a.cmd, rows)}"))
+    save(a.cmd, rows, bool(a.repos))
 
 
 # ── status ──────────────────────────────────────────────────────────────────
@@ -477,7 +690,9 @@ DAYS = ["man", "tir", "ons", "tor", "fre", "lør", "søn"]
 WEEKDAYS = ["mandager", "tirsdager", "onsdager", "torsdager", "fredager", "lørdager", "søndager"]
 # a chores job's summary of its last full run in chores.json: (statuses, label) per part
 SUMMARY = {"sync": [(("held",), "holdt igjen"), (("fail",), "feilet")],
-           "mise": [(("warn", "missing"), "trenger noe")]}
+           "mise": [(("warn", "missing"), "trenger noe")],
+           "vuln": [(("bad",), "med kritisk/høy"), (("warn",), "med moderat/lav"), (("fail",), "ikke sjekket")],
+           "hygiene": [(("bad",), "bør fikses"), (("warn",), "kan ryddes")]}
 PROBLEM = {"sync": ("fail",), "mise": ("warn", "missing")}  # repo rows that make the job ⚠ «trenger deg»
 SHOW = {"sync": ("fail", "held"), "mise": ("warn", "missing")}  # repo rows the details list
 # What each job does, for `chores status <job>`; a job not here shows its plist's program.
@@ -486,6 +701,8 @@ ABOUT = {
                    "kan gå tapt. På en feature-branch flyttes bare lokal main. Altså «git pull» for alt, trygt.",
     "chores-mise": "Sjekker at hvert repo pinner runtimene det trenger (node, pnpm, dotnet, python, …), at pinnene\n"
                    "er enige med hverandre, og at de treffer baseline i {config} [chores.baseline].",
+    "chores-pipelines": "Leser varslene i siste kjøring av hver pipeline (`wp upkeep -A`) og foreslår hva som bør fikses.\n"
+                        "Oppretter ingenting; forslagene avgjøres i fleet, under «Pipeline-varsler».",
     "pg-token": "Henter et ferskt Entra-token med az-innloggingen og skriver det i ~/.pgpass, så psql og DataGrip\n"
                 "kobler til Azure Postgres uten å lime inn token. Tokenet varer ~1 time, derfor hvert 30. minutt.",
 }
@@ -534,11 +751,7 @@ def status():
     mtime of its log. Missed («forfalt»): the last run is older than the last time it should have
     run — launchd runs a missed calendar job when the Mac wakes."""
     now = datetime.datetime.now().astimezone()
-    try:
-        with open(STATE) as f:
-            state = json.load(f)
-    except (OSError, ValueError):
-        state = {}
+    state = load_state()
     out = []
     for path in sorted(glob.glob(os.path.join(LAUNCH, LABEL + "*.plist"))):
         try:
@@ -552,7 +765,7 @@ def status():
         last, text, rows = None, "", []
         if kind and kind in state:
             last = datetime.datetime.fromisoformat(state[kind]["at"])
-            text = summary(kind, state[kind]["repos"])
+            text = state[kind].get("text") or summary(kind, state[kind]["repos"])
             rows = [r for r in state[kind]["repos"] if r["status"] in SHOW.get(kind, ())]
         elif not kind and (log := p.get("StandardOutPath")) and os.path.exists(log):
             last = datetime.datetime.fromtimestamp(os.path.getmtime(log)).astimezone()
@@ -759,6 +972,21 @@ GUIDE = """\
   Poenget er at versjonen er pinnet og konsistent, ikke at mise brukes: global.json holder for .NET.
   Baseline og skip-liste: {config} → [chores].
 
+{b}chores vuln{r}  (på forespørsel, her eller i fleet: 4)
+  Kjente sårbarheter i det som går i produksjon: `pnpm audit --prod` og `dotnet list package --vulnerable`, også
+  transitive. Pakkenavnene sendes til npm/NuGet, som når du kjører dem selv. Teller hvert varsel én gang per repo.
+    ✗  kritisk eller høy      ⚠  moderat eller lav      ✓  ingen kjente
+    ?  kunne ikke sjekkes (feilen står på linja) — ikke det samme som ✓      ·  ingen pnpm-lock eller solution
+
+{b}chores hygiene{r}  (på forespørsel; bare lokalt, retter ingenting)
+    ✗  .env i git, eller en checkout der filene er slettet
+    ⚠  filer over 5 MB, mangler lockfile/README/CLAUDE.md, brancher der upstream er borte, stash over 30 dager,
+       døde worktrees
+
+{b}chores stats{r}
+  Fra default branch på origin, uten merge-commits: commits per uke siste 12 uker, siste 30 dager og hvor mange som er
+  mine, antall personer, lokale brancher og worktrees. Fleet henter dem når fane 4 åpnes og de er over en time gamle.
+
 {b}chores status{r}  (også i fleet: tast J)
   Alle launchd-jobbene mine (com.sanderhurlen.*): når de går, sist og neste kjøring, og hvordan det gikk.
     ✓  kjørt når den skulle      ⚠  forfalt: siste kjøring er eldre enn sist den skulle gått
@@ -767,7 +995,7 @@ GUIDE = """\
   chores status <jobb>: hva jobben gjør, hva som feilet sist (per repo, eller loggen) og hva du kan gjøre.
   Sist kjørt: chores sin egen post i {state} (en manuell full kjøring teller), ellers loggens mtime.
 
-Begge skriver resultatet til {state}. --notify: macOS-varsel når noe trenger meg.
+Alle skriver resultatet til {state}; med [repo…] byttes bare de repoenes linjer ut. --notify: macOS-varsel når noe trenger meg.
 Installer launchd-jobbene: chores/install.sh (kjøres av script/install).
 """
 
@@ -795,6 +1023,13 @@ def main():
     s.add_argument("repos", nargs="*", help="only these (dir names)")
     s.add_argument("--notify", action="store_true", help="macOS notification when a repo needs something")
     s.set_defaults(fn=cmd_mise)
+
+    for kind, text in (("vuln", "known vulnerabilities in what ships (pnpm audit, dotnet list package)"),
+                       ("hygiene", ".env in git, big files, missing lockfile/README, gone branches, old stashes"),
+                       ("stats", "commits per week, mine, people, branches, worktrees")):
+        s = sub.add_parser(kind, help=text)
+        s.add_argument("repos", nargs="*", help="only these (dir names)")
+        s.set_defaults(fn=cmd_audit)
 
     s = sub.add_parser("status", help="my launchd jobs: last run, next run, how it went")
     s.add_argument("job", nargs="?", help="one job in detail: what it does, what failed, what to do (sync, mise, …)")

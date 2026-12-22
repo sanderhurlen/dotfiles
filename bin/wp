@@ -998,6 +998,8 @@ def cmd_upkeep(a):
     if found and not a.dry_run:
         print(dim("\nfiks nå: wp upkeep --fix <nøkkel> · via work item: --ok <nøkkel> · avvis: --skip <nøkkel> · eller i fleet"))
     news = [p["title"] for _, p, new in found if new]
+    if a.all and not (a.dry_run or a.pipeline or a.branch or a.mine or a.waiting):  # what launchd runs: `chores status` and fleet read it
+        load("chores").save("pipelines", [], text=f"{len(found)} forslag" + (f" · {len(news)} nye" if news else ""))
     if a.notify and news:
         notify(f"{len(news)} nye pipeline-varsler", "avgjør i fleet: " + "; ".join(news))
 
