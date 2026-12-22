@@ -3033,6 +3033,7 @@ TONES = {"green": ((114, 2), None, ""), "red": ((203, 1), None, ""), "yellow": (
          **{f"H{i}": (c, None, "") for i, c in enumerate(_HUES)}}
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 ANIM, SEA_W = 3, 13
+SAILS = {"fleet": "⛵", "tower": "🗼", "solar": "🔅"}  # what crosses the title's sea, per tab; each two cells wide
 # the title's sea (trough → crest) and the glint over the name (its last colour is the name's at rest), per tab
 SEAS = {"fleet": ((24, 25, 31, 32, 38, 39, 45, 81), (231, 195, 159, 123, 117, 81)),       # blue
         "tower": ((54, 55, 91, 92, 98, 99, 135, 177), (231, 225, 219, 213, 177, 141)),    # purple
@@ -3674,17 +3675,17 @@ def tui(scr, a, engine):
         return pairs.get((c, -1), 0) | (curses.A_BOLD if bold else 0)
 
     def brand(t, w, sailing, fresh):
-        """«～≈∼⛵≈～ fleet» (or the tab it's on): the boat sails across while fetching; when new data is in (fresh: when),
+        """«～≈∼⛵≈～ fleet» (or the tab it's on, with its own icon and colours): the boat sails across while fetching; when new data is in (fresh: when),
         the waves roll and a glint sweeps over the name once. t stands still in between. Returns the x after it."""
         if not rich:
-            put(0, 0, f" ⛵ {tab} ", w - 1, look("b-title"))
+            put(0, 0, f" {SAILS[tab]} {tab} ", w - 1, look("b-title"))
             return 10
         sea, (waves, shine) = SEA_W, SEAS[tab]
         boat = 1 + (int(t * 3) % (sea - 3) if sailing else round((math.sin(t * 0.5) + 1) / 2 * (sea - 4)))
         x = 1
         while x < sea:
             if x == boat:
-                put(0, x, "⛵", w - 1 - x, ink(231))
+                put(0, x, SAILS[tab], w - 1 - x, ink(231))
                 x += 2
                 continue
             ph = math.sin(x * 0.8 - t * 1.5)
