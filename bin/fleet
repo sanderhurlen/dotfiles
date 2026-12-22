@@ -29,8 +29,8 @@
 # 15 s, so a Claude session can read it.
 #
 # The agents fleet starts report through hooks (fleet/event.sh → ~/.cache/fleet/events.jsonl): when one
-# needs me or ends its turn, fleet notifies at once, with what the agent said, and refreshes so a freed
-# autopilot slot is used now. Agents without the hooks (started elsewhere, or FLEET_HOOKS=0) are
+# needs me fleet notifies at once, when it has waited a minute after its turn with what it said (neither when I'm
+# looking at it), and a turn's end refreshes so a freed autopilot slot is used now. Agents without the hooks (started elsewhere, or FLEET_HOOKS=0) are
 # noticed at the next refresh as before.
 #
 # Agents run in the local clone of the item's/PR's repo (found under FLEET_ROOTS,
@@ -823,13 +823,14 @@ def hook_settings():
 
 class Events:
     """events.jsonl as it grows. hooked: the sessions that report through hooks (their notifications
-    come from here, not from comparing snapshots); last: {session id: its newest event}.
+    come from here, not from comparing snapshots); last: {session id: its newest event};
+    said: {session id: the start of its last message}.
     Over LIMIT bytes at start the file is moved to events.jsonl.1, which is read too."""
     LIMIT = 1 << 20
 
     def __init__(self, path=EVENTS):
         self.path, self.pos, self.ino = path, 0, None
-        self.hooked, self.last = set(), {}
+        self.hooked, self.last, self.said = set(), {}, {}
         try:
             if os.path.getsize(path) > self.LIMIT:
                 os.replace(path, path + ".1")
@@ -852,6 +853,8 @@ class Events:
             if isinstance(e, dict) and e.get("sid") and e.get("ev"):
                 self.hooked.add(e["sid"])
                 self.last[e["sid"]] = e
+                if e["ev"] == "Stop":
+                    self.said[e["sid"]] = e.get("msg") or ""
                 out.append(e)
         return out
 
@@ -876,13 +879,15 @@ class Events:
         return self._parse(data[:end])
 
 
-def event_note(e):
-    """(what, text) for a notification about a hook event, or None when it isn't news for me."""
+def event_note(e, said=""):
+    """(what, text) for a notification about a hook event, or None when it isn't news for me. A turn that ends isn't
+    yet: half of them I answer at once. Claude says idle_prompt when the session has waited a minute; said is what
+    the agent ended with."""
     msg = " ".join((e.get("msg") or "").split())
     if e["ev"] == "Notification" and e.get("kind") in NEEDS:
         return "trenger deg", msg
-    if e["ev"] == "Stop":
-        return "er ferdig med runden", msg[:200]
+    if e["ev"] == "Notification" and e.get("kind") == "idle_prompt":
+        return "venter på deg", " ".join(said.split())[:200]
     return None
 
 
@@ -1729,15 +1734,20 @@ def notify_event(snap, name, what, text):
 def notify_one(subtitle, text, agent=None):
     """macOS notification. agent: the short id of the agent it's about — with terminal-notifier (brew),
     clicking it opens the agent (fleet/attach.sh), and a newer one about the same agent replaces it."""
+    sound = config()[0]["notify"]["sound"]
     tn = shutil.which("terminal-notifier")
     if tn:
-        cmd = [tn, "-title", "fleet", "-subtitle", subtitle, "-message", text or " ", "-sound", "Glass"]
+        cmd = [tn, "-title", "fleet", "-subtitle", subtitle, "-message", ("\\" + text if text.startswith("[") else text) or " "]
+        cmd += ["-sound", "Glass"] if sound else []
         if agent:
             cmd += ["-group", f"fleet-{agent}", "-execute", f"{shlex.quote(ATTACH_SH)} {shlex.quote(agent)}"]
-        if subprocess.run(cmd, capture_output=True).returncode == 0:
-            return
+        try:  # not allowed to notify (yet): the plain one below
+            if subprocess.run(cmd, capture_output=True, timeout=5).returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
     script = ("on run argv\n display notification (item 2 of argv) with title \"fleet\" "
-              "subtitle (item 1 of argv) sound name \"Glass\"\nend run")
+              "subtitle (item 1 of argv)" + (" sound name \"Glass\"" if sound else "") + "\nend run")
     subprocess.run(["osascript", "-e", script, subtitle, text], capture_output=True)
 
 
@@ -1781,7 +1791,7 @@ CONFIG = os.path.expanduser(os.environ.get("FLEET_CONFIG", "~/.config/fleet/conf
 DEFAULTS = {"autopilot": {"enabled": True, "triggers": ["review", "rereview", "build", "expired", "conflict", "comments", "triage"], "max_parallel": 2,
                           "backlog_hours": 24, "max_fix_attempts": 2, "hours": "07-17", "weekdays": "mon-fri",
                           "blocked_minutes": 30, "stuck_minutes": 60},
-            "notify": {"start": True, "done": True, "blocked": True}}
+            "notify": {"start": True, "done": True, "blocked": True, "sound": False}}
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 BUSY = ("running", "working", "blocked")  # agent states that hold one of autopilot's slots
 FINISHED = ("done", "idle", "failed", "error")
@@ -2023,7 +2033,7 @@ class Pilot:
         self.pending = {k: t for k, t in self.pending.items() if k not in s.agents and now - t < 120}
         return sum(1 for n, st in s.agents.items() if self.holds(st, s.quiet.get(n))) + len(self.pending)
 
-    def start(self, x, st, why, fp, notify_=True):
+    def start(self, x, st, why, fp):
         try:
             line = launch(Auto(x, why))
         except RuntimeError as e:
@@ -2033,8 +2043,6 @@ class Pilot:
             st["failed"].pop(x.key, None)
             self.pending[agent_name(Auto(x, why))] = time.time()
             line = "🤖 " + line
-            if notify_ and self.cfg["notify"]["start"]:
-                notify_one(f"🤖 startet {agent_name(Auto(x, why))}", f"!{x.id} {x.title}")
         st["started"].setdefault(x.key, []).append(fp)
         return line
 
@@ -2219,7 +2227,7 @@ class Pilot:
         if not t and isinstance(x, Mine):
             raise RuntimeError(f"!{x.id}: ingen konflikt, rødt bygg eller tråd å svare på")
         why, fp, _ = t or ("review", f"{x.key}@review", None)
-        line = self.start(x, st, why, f"{fp}#{int(time.time())}", notify_=False)
+        line = self.start(x, st, why, f"{fp}#{int(time.time())}")
         self.save(st)
         if x.key in st["failed"]:
             raise RuntimeError(line)
@@ -3410,6 +3418,18 @@ def titles():
     return None if r.returncode else [l for l in r.stdout.splitlines() if l.strip()]
 
 
+def watching(name, titles_):
+    """Whether I'm looking at the agent's session: it's on screen and Ghostty is the app in front."""
+    if name not in {canon(re.sub(r"^[^\w#]+\s+", "", t.strip())) for t in titles_}:
+        return False
+    try:
+        r = subprocess.run(["sh", "-c", 'lsappinfo info -only name "$(lsappinfo front)"'],
+                           capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "ghostty" in r.stdout.lower()
+
+
 def linked_keys(snap, titles_):
     """Keys of the rows the sessions on screen are about, shown or not."""
     want = set()
@@ -3622,9 +3642,10 @@ def tui(scr, a, engine):
                 continue
             if e["ev"] in ("Stop", "SessionEnd"):
                 wake.set()  # its state changed and its autopilot slot may be free: refresh now, not in up to 15 s
-            if note := event_note(e):
+            if note := event_note(e, ev.said.get(e["sid"], "")):
                 what, text = note
-                if not a.quiet and pilot.cfg["notify"]["done" if e["ev"] == "Stop" else "blocked"]:
+                if not a.quiet and pilot.cfg["notify"]["done" if e.get("kind") == "idle_prompt" else "blocked"] \
+                        and not watching(name, on_screen):
                     notify_event(s, name, what, text)
         pend = later
         s.events = {n: ev.last[sid] for n, sid in s.newest.items() if sid in ev.last}
@@ -4097,7 +4118,8 @@ GUIDE = """\
   Starter  agenter på work items: /implement, /wayfinder, /tdd, /diagnosing-bugs, /code-review, /to-tickets
   Handler  approve, auto-complete, complete, abandon, state, sprint — uten å åpne ADO
   Rydder   worktrees, brancher og agenter når work itemet er Done eller PR-en er borte
-  Varsler  når en agent trenger meg eller er ferdig med runden — med det den sa, med én gang (hooks);
+  Varsler  når en agent trenger meg (med én gang), eller har ventet et minutt etter runden — med det den sa (hooks);
+           ikke når jeg har økta foran meg i Ghostty;
            holder macen våken; viser launchd-jobbene (J)
   Deler    lista med Claude (screen.txt, state.json) og Raycast (menylinje, Fleet-lista)
 
@@ -4159,7 +4181,7 @@ GUIDE = """\
 
   fleet [-a] [--no-split] [-q] [--no-autopilot]
                             levende liste, oppdateres hvert {refresh}. sekund
-                            varsler (macOS) når en fleet-agent trenger deg eller er ferdig (-q: ingen varsler);
+                            varsler (macOS) når en fleet-agent trenger deg eller har ventet et minutt på svar, ikke om du har økta foran deg (-q: ingen varsler);
                             agentene fleet starter melder fra selv via hooks (fleet/event.sh), FLEET_HOOKS=0 skrur av;
                             med terminal-notifier (brew) åpner et klikk på varselet agenten (`claude attach`)
                             autopilot på, se AUTOPILOT (--no-autopilot: av denne økta)

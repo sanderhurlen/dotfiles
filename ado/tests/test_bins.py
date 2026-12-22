@@ -457,12 +457,26 @@ def test_fleet_event_hook_and_events(tmp_path):
     new = ev.poll()
     assert [(e["sid"], e["ev"], e["kind"]) for e in new] == [("s1", "Notification", "permission_prompt"), ("s1", "Stop", None)]
     assert fleet.event_note(new[0]) == ("trenger deg", "Claude needs your permission")
-    assert fleet.event_note(new[1]) == ("er ferdig med runden", "Bygget er grønt. Pushet.")
+    assert fleet.event_note(new[1]) is None  # I may be answering already; idle_prompt a minute later is the news
     with open(log, "a") as f:
         f.write('op"}\n')
     assert [e["sid"] for e in ev.poll()] == ["s2"]
     assert ev.last["s1"]["ev"] == "Stop" and {"old", "s1", "s2"} <= ev.hooked
-    assert fleet.event_note({"sid": "x", "ev": "Notification", "kind": "idle_prompt"}) is None
+    idle = {"sid": "s1", "ev": "Notification", "kind": "idle_prompt", "msg": "Claude is waiting for your input"}
+    assert fleet.event_note(idle, ev.said["s1"]) == ("venter på deg", "Bygget er grønt. Pushet.")
+
+
+def test_fleet_does_not_notify_about_the_session_i_am_looking_at(monkeypatch):
+    import types
+    from ado import load
+    fleet = load("fleet")
+    front = "Ghostty"
+    monkeypatch.setattr(fleet.subprocess, "run", lambda *a, **k: types.SimpleNamespace(
+        stdout=f'"LSDisplayName"="{front}"', returncode=0))
+    assert fleet.watching("fleet-pr-7012-fix", ["◑ fleet-pr-7012-fix"])
+    assert not fleet.watching("fleet-pr-7012-review", ["◑ fleet-pr-7012-fix"])
+    front = "Firefox"
+    assert not fleet.watching("fleet-pr-7012-fix", ["◑ fleet-pr-7012-fix"])
 
 
 def test_fleet_starts_agents_with_the_event_hooks(monkeypatch):
@@ -528,6 +542,11 @@ def test_fleet_notification_opens_the_agent_with_terminal_notifier(tmp_path, mon
     assert args[args.index("-execute") + 1] == f"{fleet.ATTACH_SH} ab12cd"
     assert args[args.index("-group") + 1] == "fleet-ab12cd"
     assert os.access(fleet.ATTACH_SH, os.X_OK)
+    cfg = fleet.config()[0]
+    for on in (True, False):
+        monkeypatch.setattr(fleet, "config", lambda: ({"notify": cfg["notify"] | {"sound": on}}, ""))
+        fleet.notify_one("a", "b")
+        assert ("-sound" in log.read_text().splitlines()) is on
 
 
 def test_fleet_review_prompt_goes_through_the_review_pr_skill(monkeypatch):
