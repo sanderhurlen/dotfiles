@@ -177,6 +177,7 @@ _bins_fleet() {
   local -a subs=(
     'live:live list'
     'ls:print the list once (and write the state files)'
+    'queue:the work queue and how each item in it stands'
     'go:background agent on a work item'
     'review:background agent reviewing a PR'
     'fix:background agent fixing my PR\: conflicts, failing build, review comments'
@@ -195,6 +196,7 @@ _bins_fleet() {
   case $sub in
     (live) _arguments '(-a --all)'{-a,--all}'[all others'\'' PRs, not just where I'\''m reviewer]' '--no-split[don'\''t open the claude agents pane in Ghostty]' '(-q --quiet)'{-q,--quiet}'[no notification when an agent needs me]' '--no-clean[don'\''t remove finished worktrees and orphan agents]' '--no-autopilot[start no agents by itself this session]' '(-R --reviewed)'{-R,--reviewed}'[start on the PRs I'\''ve reviewed (R toggles)]' ;;
     (ls) _arguments '(-a --all)'{-a,--all}'[]' '(-R --reviewed)'{-R,--reviewed}'[the PRs I'\''ve reviewed, not those left to review]' '(-u --unfold)'{-u,--unfold}'[show maps'\'' and specs'\'' open tickets, and other iterations'\'' items]' ;;
+    (queue) ;;
     (go) _arguments '1:id:_bins_items' '(-n --dry-run)'{-n,--dry-run}'[print the command, start nothing]' ;;
     (review) _arguments '1:id:_bins_prs' '(-n --dry-run)'{-n,--dry-run}'[print the command, start nothing]' ;;
     (fix) _arguments '1:id:_bins_prs' '(-n --dry-run)'{-n,--dry-run}'[print the command, start nothing]' ;;

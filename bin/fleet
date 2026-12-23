@@ -17,6 +17,7 @@
 #                            shows `wp upkeep`'s pipeline-warning proposals: nothing is created until I accept one
 #                            work queue: enter → k on a work item; autopilot starts it when there's room, if
 #                            `wi solo` says an agent can do it alone (/solo-ticket → draft PR)
+#   fleet queue              the work queue and how each item in it stands (K in the list)
 #   fleet ls                 same list, printed once
 #   fleet go 8698            background agent on a work item: map → /wayfinder, else /implement
 #   fleet review 6966        background agent reviewing a PR: /review-pr → draft (`wr draft`)
@@ -2022,6 +2023,26 @@ class Queue:
             self.put(key, **{**e, **more})
 
 
+def queue_rows(q, snap):
+    """[(Work, entry, how it stands)] of the work queue as `K` and `fleet queue` show it: what has started first,
+    then the rest in the order they'll start. Not started: what autopilot says on the row."""
+    rows = {w.key: w for w in snap.items + [t for m in snap.items for t in m.children]}
+    says = {"blocked": "⏸ venter på deg", "done": "agenten er ferdig", "idle": "agenten er ferdig",
+            "failed": "✗ agenten feilet", "error": "✗ agenten feilet"}
+    out = []
+    for k, e in sorted(q.items(), key=lambda x: (not x[1].get("started"), x[1]["at"])):
+        if not (w := rows.get(k)):
+            continue
+        if e.get("started"):
+            st = snap.agents.get(agent_name(w))
+            how = says.get(st, "▶ jobber" if st in BUSY or time.time() - e["started"] < 120 else "agenten er borte")
+            how += "".join(f" · !{m.id} {'draft' if m.pr.draft else mine_status(m)[0]}" for m in w.prs)
+        else:
+            how = snap.auto.get(k, ("🔍 kan den gjøres alene?",))[0]
+        out.append((w, e, how))
+    return out
+
+
 def queueable(w):
     """A row the queue is for: one item with something to build, not a map, a spec, an Issue with tasks under it, or a decision."""
     return isinstance(w, Work) and w.kind == "item" and not w.folds and not w.decision
@@ -2331,6 +2352,14 @@ class Pilot:
         self.work.put(w.key, at=time.time())
         return f"⏳ #{w.id} i kø, sjekker om den kan gjøres alene"
 
+    def first(self, w):
+        """Start this one before the others in the queue."""
+        q = self.work.read()
+        if w.key not in q:
+            raise RuntimeError(f"#{w.id} er ikke i køen lenger")
+        self.work.note(w.key, at=min(e["at"] for e in q.values()) - 1)
+        return f"#{w.id} står først i køen"
+
     def check(self, w):
         """Ask `wi solo` about the item, in the background."""
         cmd = [WI, "solo", str(w.id)] + [a for p, r in sorted(clones()) for a in ("--repo", f"{p}/{r}")]
@@ -2491,6 +2520,27 @@ def queue_option(p, x, agents_):
     out = e and not e.get("started")
     return [("k", "ta ut av arbeidskøen" if out else "legg i arbeidskøen (starter selv, bare om den kan gjøres alene)",
              lambda: p.enqueue(x, agents_ or {}), False)]
+
+
+def queue_menu(p, snap):
+    """`K`: the work queue in the order it starts, and how each stands; a key opens one."""
+    rows = queue_rows(p.work.read(), snap)
+    if not rows:
+        raise RuntimeError("arbeidskøen er tom — enter → k på et work item legger det inn")
+    return (f"arbeidskø · {len(rows)}", [
+        (key, f"#{w.id} {w.title[:44]}  {how}", lambda w=w, e=e, how=how: queued_menu(p, w, e, how), "sub")
+        for key, (w, e, how) in zip("123456789abcdefghi", rows)])
+
+
+def queued_menu(p, w, e, how):
+    waits = p.lock and not e.get("started")
+    pr = next(iter(w.prs), None)
+    see = lambda url: lambda: subprocess.run(["open", url]) and ""
+    return (f"#{w.id} {w.title[:50]} · {how}", [
+        *([("p", f"åpne PR !{pr.id}", see(pr.url), False)] if pr else []),
+        ("o", "åpne work item", see(w.url), False),
+        *([("f", "først i køen", lambda: p.first(w), False),
+           ("x", "ta ut av køen", lambda: p.enqueue(w, {}) if w.key in p.work.read() else "", False)] if waits else [])])
 
 
 def jobs_menu():
@@ -3831,6 +3881,8 @@ def write_state(snap, everyone, open_=(), cur=None, msg="", done=False, turn=Non
         "cleanedThisRefresh": snap.cleaned, "cleanupLog": LOG,
         "autopilot": {"status": snap.autohead or None, "rows": {k: c for k, (c, _) in snap.auto.items()},
                       "config": CONFIG, "state": Pilot.PATH},
+        "workQueue": [{"id": w.id, "title": w.title, "url": w.url, "status": how, "started": bool(e.get("started")),
+                       "prs": [m.id for m in w.prs]} for w, e, how in queue_rows(Queue().read(), snap)],
     }
     for name, body in (("screen.txt", "\n".join(screen) + "\n"),
                        ("state.json", json.dumps(state, indent=2, ensure_ascii=False) + "\n")):
@@ -4292,7 +4344,7 @@ def tui(scr, a, engine):
         keys = f"{tabs} · ↑↓ flytt · enter valg · o åpne · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "tower" else \
             f"{tabs} · ↑↓ flytt · enter valg · o åpne · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "solar" else \
             f"{tabs} · ↑↓ flytt · enter valg · →/← fold ut/inn repo · o åpne · ? hjelp · r oppdater · q avslutt" if tab == "chores" else \
-            f"{tabs} · ↑↓ flytt · enter valg · →/← fold ut/inn kart/spec/iterasjon · o åpne · a {'mine' if a.all else 'alle'} PRer · A autopilot · J jobber · ? hjelp · r oppdater · q avslutt" \
+            f"{tabs} · ↑↓ flytt · enter valg · →/← fold ut/inn kart/spec/iterasjon · o åpne · a {'mine' if a.all else 'alle'} PRer · K kø · A autopilot · J jobber · ? hjelp · r oppdater · q avslutt" \
                f"  ·  {short(OUT)}/screen.txt"
         if edit:
             put(h - 1, 0, f"{edit[0]}: {edit[1]}"[-(w - 2):] + "█", w - 1, pal["cyan"] | curses.A_BOLD)
@@ -4396,6 +4448,11 @@ def tui(scr, a, engine):
             wake.set()
             sun_wake.set()
             house_wake.set()
+        elif k == ord("K"):
+            try:
+                pop = queue_menu(pilot, s)
+            except RuntimeError as e:
+                msg, err = str(e), True
         elif k == ord("J"):
             try:
                 pop = jobs_menu()
@@ -4506,6 +4563,22 @@ def cmd_ls(a):
         [w for w in s.items if not w.current])} | {"released"} if a.unfold else ()
     for parts, _ in lines(s, a.all, open_, a.reviewed):
         print(paint(parts, min(shutil.get_terminal_size((100, 20)).columns, 140)))
+
+
+def cmd_queue(a):
+    """The work queue as the running fleet last wrote it: only its autopilot knows why something waits."""
+    try:
+        with open(os.path.join(OUT, "state.json")) as f:
+            s = json.load(f)
+    except (OSError, ValueError):
+        die("ingen state.json — start fleet først")
+    rows = s.get("workQueue") or []
+    for r in rows:
+        print(f"#{r['id']:<6} {r['title'][:50]:<50}  {r['status']}")
+    if not rows:
+        print(dim("arbeidskøen er tom — enter → k på et work item i fleet legger det inn"))
+    if (old := time.time() - datetime.datetime.fromisoformat(s["updated"]).timestamp()) > 120:
+        print(yellow(f"fleet kjører ikke, dette er {span(old)} gammelt"))
 
 
 def find_work(id):
@@ -4775,6 +4848,7 @@ GUIDE = """\
   fleet go <id> [-n]        bakgrunnsagent på et work item (-n: vis kommandoen)
   fleet review <id> [-n]    bakgrunnsagent som reviewer en PR
   fleet fix <id> [-n]       bakgrunnsagent som fikser min PR: konflikter, bygg, review-kommentarer
+  fleet queue               arbeidskøen og hvor hver sak står (fra lista som kjører)
   fleet prune [-n]          fjern ferdige foreldreløse agenter (claude rm; kjørende listes bare)
   fleet branches [-d]       ferdige lokale brancher i klonene; -d sletter etter [y/N]
   fleet prune --id <id>     fjern én (stoppes først om den kjører)
@@ -4793,6 +4867,8 @@ GUIDE = """\
   ↑↓ / j k  flytt · enter valg for raden · o åpne i nettleser · a mine/alle PRer · ←/→ i PR-lista: PRer å reviewe/reviewa · r oppdater · q avslutt
   ?         denne teksten (q tilbake)
   A         autopilot: a slå av/på · u tillat utenfor arbeidstid i 1 t (a gjelder økta)
+  K         arbeidskøen i den rekkefølgen den starter, og hvor hver sak står; tallet → o åpne · p PR-en ·
+            f først i køen · x ta ut. `fleet queue` skriver den ut
   J         launchd-jobbene (`chores status`): sist og neste kjøring, ⚠ forfalt / trenger deg, ✗ feilet;
             jobbens tast → i hva den gjør, hva som feilet og hva du kan gjøre · k kjør nå · l loggen
   → / l     fold ut kart/spec (åpne tickets: ledig / tatt / blokkert) · ← / h fold inn · space veksle
@@ -4965,6 +5041,9 @@ def main():
     s.add_argument("-R", "--reviewed", action="store_true", help="the PRs I've reviewed, not those left to review")
     s.add_argument("-u", "--unfold", action="store_true", help="show maps' and specs' open tickets, and other iterations' items")
     s.set_defaults(fn=cmd_ls)
+
+    s = sub.add_parser("queue", help="the work queue and how each item in it stands")
+    s.set_defaults(fn=cmd_queue)
 
     for name, fn, h in (("go", cmd_go, "background agent on a work item"),
                         ("review", cmd_review, "background agent reviewing a PR")):

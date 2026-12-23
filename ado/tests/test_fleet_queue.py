@@ -128,6 +128,34 @@ def test_a_start_that_fails_is_shown_and_not_retried(fleet, monkeypatch):
     assert "ingen lokal klone" in tick(p, fleet, [w])["fleet-wi-1"]
 
 
+def test_the_view_shows_the_order_it_starts_in_and_can_change_it(fleet):
+    p, items = fleet.Pilot(), [work(fleet, 1), work(fleet, 2), work(fleet, 3)]
+    fleet.answers = {1: YES, 2: NO, 3: YES}
+    with pytest.raises(RuntimeError, match="tom"):
+        fleet.queue_menu(p, fleet.Snapshot(items))
+    for w in items:
+        p.enqueue(w, {})
+    s = fleet.Snapshot(items, mine_=[pr()] * 3)
+    p.run_queue(s, s.auto, 2), p.run_queue(s, s.auto, 2)
+    title, opts = fleet.queue_menu(p, s)
+    assert title == "arbeidskø · 3" and [o[0] for o in opts] == ["1", "2", "3"]
+    assert "3 PRer venter på deg" in opts[0][1] and "ikke alene" in opts[1][1]
+    acts = {o[0]: o[2] for o in opts[2][2]()[1]}
+    acts["f"]()
+    assert [w.id for w, *_ in fleet.queue_rows(p.work.read(), s)] == [3, 1, 2]
+    acts["x"]()
+    assert [w.id for w, *_ in fleet.queue_rows(p.work.read(), s)] == [1, 2]
+
+
+def test_the_view_says_how_a_started_one_stands(fleet):
+    p, w = fleet.Pilot(), work(fleet, 1)
+    p.work.put(w.key, at=1, started=1)
+    how = lambda st: fleet.queue_rows(p.work.read(), fleet.Snapshot([w], agents_={"fleet-wi-1-go": st} if st else {}))[0][2]
+    assert how("working") == "▶ jobber" and how("blocked") == "⏸ venter på deg" and how(None) == "agenten er borte"
+    _, opts = fleet.queue_menu(p, fleet.Snapshot([w]))
+    assert [o[0] for o in opts[0][2]()[1]] == ["o"]  # started: no longer something to move or take out
+
+
 def test_only_the_queues_agents_get_the_guard(monkeypatch):
     f = load("fleet")
     monkeypatch.setattr(f, "where_work", lambda w: ("/src", None))
