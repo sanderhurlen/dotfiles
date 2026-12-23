@@ -288,6 +288,7 @@ _bins_entra() {
 _bins_standup() {
   local -a subs=(
     'show:the standup for my teams, or the named ones'
+    'meg:only mine, over all teams'
     'teams:my teams with area paths and sprint'
     'help:forklaring (norsk)'
   )
@@ -299,6 +300,7 @@ _bins_standup() {
   if [[ -n ${(M)subs:#$sub:*} ]]; then shift words; (( CURRENT-- )); else sub=show; fi
   case $sub in
     (show) _arguments '*:team name prefixes (default\: config default, else all mine):_bins_teams' '(-c --copy)'{-c,--copy}'[plain text, also to the clipboard]' '(-v --verbose)'{-v,--verbose}'[also what is going fine]' '(-a --all)'{-a,--all}'[every team in the org, not just mine]' '--fresh[fetch the teams again, not from the day'\''s cache]' ;;
+    (meg) _arguments '(-c --copy)'{-c,--copy}'[also to the clipboard, ready for Teams]' '--uten[without Claude'\''s summary]' ;;
     (teams) _arguments '(-a --all)'{-a,--all}'[every team in the org]' ;;
     (help) ;;
   esac

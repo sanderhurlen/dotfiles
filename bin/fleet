@@ -40,10 +40,10 @@
 # default ~/visense), else in the first root. Named for what they work on and their role:
 # fleet-wi-<id>-<role> / fleet-pr-<id>-<role> (fleet-pr-7012-fix, fleet-pr-6966-review), so every
 # agent on a PR or work item shows on its row and goes when it does.
-# Three tabs (1/2/3, or tab for the next) and one only 4 opens: «fleet», the list; «tower», what waits for me — mail and Teams; «solar», my merged
+# Three tabs (1/2/3, or tab for the next) and two only 4 and 5 open: «fleet», the list; «tower», what waits for me — mail and Teams; «solar», my merged
 # PRs that aren't in prod yet, by repo (ado/solar.py), approved from there; «chores» (4), my launchd jobs, the audits
-# (`chores vuln|hygiene`) and how each repo stands. Mail and Teams text is never written to screen.txt/state.json, only counts.
-# TUI: ? what fleet does · 1/2/3/4 fleet/tower/solar/chores · ↑↓/jk move · enter (or m) actions for the row, starting its agent on top · →/← unfold/fold a map, spec or iteration · o open · a all PRs · ←/→ in the PR list: reviewed PRs · A autopilot · J launchd jobs · r refresh · q quit
+# (`chores vuln|hygiene`) and how each repo stands; «standup» (5), what is mine since the last workday (`standup meg`). Mail and Teams text is never written to screen.txt/state.json, only counts.
+# TUI: ? what fleet does · 1/2/3/4/5 fleet/tower/solar/chores/standup · ↑↓/jk move · enter (or m) actions for the row, starting its agent on top · →/← unfold/fold a map, spec or iteration · o open · a all PRs · ←/→ in the PR list: reviewed PRs · A autopilot · J launchd jobs · r refresh · q quit
 
 import argparse
 import concurrent.futures
@@ -62,6 +62,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import tomllib
@@ -76,7 +77,7 @@ from tower import innboks
 from tower.config import data_rot
 from tower.handlinger import UTSETT_VALG, utsett_til
 
-wf, wp, wr, wi, chores = load("wf"), load("wp"), load("wr"), load("wi"), load("chores")
+wf, wp, wr, wi, chores, standup = (load(n) for n in ("wf", "wp", "wr", "wi", "chores", "standup"))
 A, rest, me = wp.A, wr.rest, wr.me
 
 STATES = ("Doing", "To Do")
@@ -84,8 +85,9 @@ OLD = 45  # days: a work item assigned to me longer than this loses me as assign
 REFRESH = 15  # seconds between data refreshes
 SOLAR = 60    # seconds between solar's: merged PRs, their runs
 CHORES = 60   # seconds between reads of the launchd jobs and chores.json
+STANDUP = 60  # seconds between standup's reads, only while its tab is open
 TABS = ("fleet", "tower", "solar")  # in the order the tab key takes them
-ALL_TABS = TABS + ("chores",)  # by number; chores is only reached by its own
+ALL_TABS = TABS + ("chores", "standup")  # by number; these two are only reached by their own
 SKIP = "--dangerously-skip-permissions"  # every agent fleet starts, and every one dispatched from agent view
 WRITE = 15    # seconds between state file writes
 RECEIPT = 5   # seconds the bottom line shows how what I did went, before the keys are back
@@ -3394,6 +3396,51 @@ def chores_menu(x):
         *([("o", "åpne i nettleseren", lambda: subprocess.run(["open", x.url]) and "", False)] if x.url else [])])
 
 
+# ── standup ─────────────────────────────────────────────────────────────────
+# The fifth tab, only by its number: what is mine since the last workday, over all teams. bin/standup reads and
+# sorts it (`standup meg`); the teams' own standups stay there.
+
+STANDUP_TONE = {"Nesten ferdig": "yellow", "Står fast": "red", "I gang": "cyan", "Neste i sprinten": "blue"}  # else (Ferdig siden …) green
+
+
+def standup_lines(sections, at=0.0, error="", got=None, writing=False, width=120):
+    """[(parts, row | None)] for the tab, like lines(). got: Claude's summary (standup.saved_summary)."""
+    out = [([("⚠ ", "yellow"), (error, "yellow")], None)] if error else []
+    if not at:
+        return out or [([("  henter …", "dim")], None)]
+    if got or writing:
+        note = "Claude skriver …" if writing else \
+            f"Claude, {ago(datetime.datetime.fromtimestamp(got['at'], datetime.timezone.utc))} siden · w skriv på nytt"
+        out.append(([("━━ ", "magenta"), ("Sammendrag", "bold"), (f"  {note}", "dim"), (" ", None), ("", "rule")], None))
+        for k, label in standup.PARTS:
+            for n, l in enumerate(textwrap.wrap((got or {"parts": {}})["parts"].get(k, ""), max(20, min(width, 120) - 18))):
+                out.append(([(f"  {'' if n else label:<12}", "magenta"), (l, None)], None))
+    for title, ls in sections:
+        tone = STANDUP_TONE.get(title, "green")
+        out += [([], None)] if out else []
+        out.append(([("━━ ", tone), (title, "bold"), (f"  {len(ls)}", tone), (" ", None), ("", "rule")], None))
+        for x in ls:
+            out.append(([(f"  {x.icon} ", x.tone), (f"{x.ref:<7}", "dim"), (x.title, "flex"), ("", "fill"),
+                         (f"  {x.tail}", x.tone if x.ref[0] == "!" or title == "Står fast" else "dim")], x))
+    return out if sections else out + [([("  ingenting å melde", "dim")], None)]
+
+
+def standup_copy(text, what="standup"):
+    if not text:
+        raise RuntimeError("sammendraget er ikke skrevet ennå")
+    subprocess.run(["pbcopy"], input=text.encode(), check=True)
+    return f"✓ {what} kopiert"
+
+
+def standup_menu(x, sections, got, write):
+    """Like menu(), for a row in the standup tab; write() has Claude write the summary again."""
+    return (f"{x.ref} {x.title[:50]}", [
+        ("o", "åpne i nettleseren", lambda: subprocess.run(["open", x.url]) and "", False),
+        ("c", "kopier alt, sammendrag og liste (til Teams)", lambda: standup_copy(standup.mine_text(sections, got)), False),
+        ("s", "kopier bare sammendraget", lambda: standup_copy(standup.summary_text(got), "sammendrag"), False),
+        ("w", "skriv sammendraget på nytt", write, False)])
+
+
 def status_menu(w):
     return (f"#{w.id} status", [(str(n), st + ("  (nå)" if st == w.state else ""),
                                  lambda st=st: set_state(w, st), False)
@@ -3426,12 +3473,13 @@ TONES = {"green": ((114, 2), None, ""), "red": ((203, 1), None, ""), "yellow": (
          **{f"H{i}": (c, None, "") for i, c in enumerate(_HUES)}}
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 ANIM, SEA_W = 3, 13
-SAILS = {"fleet": "⛵", "tower": "🗼", "solar": "🔅", "chores": "🧽"}  # what crosses the title's sea, per tab; each two cells wide
+SAILS = {"fleet": "⛵", "tower": "🗼", "solar": "🔅", "chores": "🧽", "standup": "🙋"}  # what crosses the title's sea, per tab; each two cells wide
 # the title's sea (trough → crest) and the glint over the name (its last colour is the name's at rest), per tab
 SEAS = {"fleet": ((24, 25, 31, 32, 38, 39, 45, 81), (231, 195, 159, 123, 117, 81)),       # blue
         "tower": ((54, 55, 91, 92, 98, 99, 135, 177), (231, 225, 219, 213, 177, 141)),    # purple
         "solar": ((94, 130, 166, 172, 208, 214, 215, 220), (231, 230, 229, 222, 215, 208)),  # orange
-        "chores": ((238, 240, 242, 244, 246, 248, 250, 252), (231, 255, 254, 252, 250, 248))}  # grey
+        "chores": ((238, 240, 242, 244, 246, 248, 250, 252), (231, 255, 254, 252, 250, 248)),  # grey
+        "standup": ((22, 28, 29, 34, 35, 41, 78, 114), (231, 194, 157, 156, 120, 114))}  # green
 SECTION = {"urgent": "red", "ready": "green", "wait": "yellow", "work": "yellow", "review": "magenta", "mine": "green", "warn": "yellow", "orphan": "red",
            "moving": "cyan", "short": "red", "jobs": "cyan", "audits": "magenta", "repos": "green"}
 
@@ -4106,6 +4154,8 @@ def tui(scr, a, engine):
     tab, saved = "fleet", {}  # one of TABS; the other tabs' (key, sel, top)
     sun, sun_wake = ([], [], 0.0), threading.Event()  # solar: (batches, errors, when read)
     house, house_wake = (([], [], []), 0.0, ""), threading.Event()  # chores: (read_chores(), when, error)
+    stand, stand_wake = ([], 0.0, "", {}, False), threading.Event()  # standup: (sections, when, error, summary, writing)
+    rewrite = threading.Event()  # w: write the summary now, though it isn't due
     inn, inn_at = innboks.Innboks(), 0.0  # tower's mail and Teams, read every second
     pilot = Pilot(on=not a.no_autopilot)
     if pilot.error:
@@ -4123,6 +4173,8 @@ def tui(scr, a, engine):
             if stats_old() and not running("stats"):
                 audit("stats")
             house_wake.set()
+        elif to == "standup":
+            stand_wake.set()
 
     def loader():
         nonlocal snap, loading
@@ -4166,7 +4218,34 @@ def tui(scr, a, engine):
             house_wake.wait(CHORES)
             house_wake.clear()
 
+    def scribe():
+        nonlocal stand
+        retry = 0.0
+        while True:
+            stand_wake.wait(STANDUP)
+            stand_wake.clear()
+            if tab != "standup":
+                continue
+            got = standup.saved_summary()
+            try:
+                secs = standup.mine(standup.config())
+                force = rewrite.is_set() and bool(secs)
+                rewrite.clear()
+                due = force or standup.summary_due(secs, got) and time.time() >= retry
+                stand = (secs, time.time(), "", got, due)  # the list at once; the summary takes Claude some seconds
+                if due:
+                    retry = time.time() + standup.SUMMARY_AGE  # should it fail: not at every read
+                    stand = (secs, time.time(), "", standup.summarize(secs), False)
+            except (Exception, SystemExit) as e:  # keep what was read
+                stand = (stand[0], stand[1], f"standup: {e}", got, False)
+
+    def write_summary():
+        rewrite.set()
+        stand_wake.set()
+        return ""
+
     threading.Thread(target=loader, daemon=True).start()
+    threading.Thread(target=scribe, daemon=True).start()
     threading.Thread(target=keeper, daemon=True).start()
     threading.Thread(target=sunrise, daemon=True).start()
     on_screen = []  # titles(), read every second
@@ -4269,9 +4348,10 @@ def tui(scr, a, engine):
         if ended:
             house_wake.set()
         results += bad
-        sun_, house_ = sun, house  # the same ones for this frame
+        sun_, house_, stand_ = sun, house, stand  # the same ones for this frame
         ls = turn_lines(turn, open_) if tab == "tower" else solar_lines(*sun_) if tab == "solar" else \
-            chores_lines(*house_[0], open_, *house_[1:]) if tab == "chores" else lines(s, a.all, open_, a.reviewed)
+            chores_lines(*house_[0], open_, *house_[1:]) if tab == "chores" else \
+            standup_lines(*stand_, scr.getmaxyx()[1]) if tab == "standup" else lines(s, a.all, open_, a.reviewed)
         rows = [x for _, x in ls if x is not None]
         keys_ = [x.key for x in rows]
         sel = keys_.index(key) if key in keys_ else max(0, min(sel, len(rows) - 1))
@@ -4344,6 +4424,7 @@ def tui(scr, a, engine):
         keys = f"{tabs} · ↑↓ flytt · enter valg · o åpne · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "tower" else \
             f"{tabs} · ↑↓ flytt · enter valg · o åpne · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "solar" else \
             f"{tabs} · ↑↓ flytt · enter valg · →/← fold ut/inn repo · o åpne · ? hjelp · r oppdater · q avslutt" if tab == "chores" else \
+            f"{tabs} · ↑↓ flytt · enter valg · o åpne · c kopier alt · s kopier sammendraget · w skriv det på nytt · ? hjelp · r oppdater · q avslutt" if tab == "standup" else \
             f"{tabs} · ↑↓ flytt · enter valg · →/← fold ut/inn kart/spec/iterasjon · o åpne · a {'mine' if a.all else 'alle'} PRer · K kø · A autopilot · J jobber · ? hjelp · r oppdater · q avslutt" \
                f"  ·  {short(OUT)}/screen.txt"
         if edit:
@@ -4448,6 +4529,7 @@ def tui(scr, a, engine):
             wake.set()
             sun_wake.set()
             house_wake.set()
+            stand_wake.set()
         elif k == ord("K"):
             try:
                 pop = queue_menu(pilot, s)
@@ -4485,6 +4567,17 @@ def tui(scr, a, engine):
                 pop = solar_menu(cur, sun_[0], s.agents)
             elif k == ord("o"):
                 act(lambda: subprocess.run(["open", cur.url]) and "")
+        elif tab == "standup":
+            if k in (10, 13, curses.KEY_ENTER, ord("m")):
+                pop = standup_menu(cur, stand_[0], stand_[3], write_summary)
+            elif k == ord("o"):
+                act(lambda: subprocess.run(["open", cur.url]) and "")
+            elif k == ord("c"):
+                act(lambda: standup_copy(standup.mine_text(stand_[0], stand_[3])))
+            elif k == ord("s"):
+                act(lambda: standup_copy(standup.summary_text(stand_[3]), "sammendrag"))
+            elif k == ord("w"):
+                write_summary()
         elif tab == "chores":
             if k in (10, 13, curses.KEY_ENTER, ord("m")):
                 pop = chores_menu(cur)
@@ -4764,7 +4857,7 @@ GUIDE = """\
 
 {b}ORG{r}  {org} (alle prosjekter)
 
-{b}TOWER{r}  {d}(1 fleet, 2 tower, 3 solar, 4 chores; tab tar neste av de tre første: fleet, lista under, tower, mail og Teams som venter på meg, og solar; navnet i toppen sier hvor jeg er){r}
+{b}TOWER{r}  {d}(1 fleet, 2 tower, 3 solar, 4 chores, 5 standup; tab tar neste av de tre første: fleet, lista under, tower, mail og Teams som venter på meg, og solar; navnet i toppen sier hvor jeg er){r}
   Haster         det triagen til tower sier haster, mail og Teams
   Utkast         klare til å gå gjennom: ✉ mail og ◆ Teams (utkast på PR-er: enter → p på raden i fleet)
   Du må svare    ✉ mail og ◆ Teams der noen venter på deg og utkastet mangler, skrives eller feilet
@@ -4797,6 +4890,13 @@ GUIDE = """\
                  holdt igjen/fetch feilet (sync) · ☣ sårbarheter · rydd (hygiene) · pins (mise). →/← viser dem i ord
                  enter → a alle auditene · v/h/p bare én · s sync · c VS Code · o nettleser
                  Tallene er fra default branch på origin, og leses på nytt når fanen åpnes og de er over en time gamle.
+
+{b}STANDUP{r}  {d}(bare med 5, ikke tab; mitt på tvers av team, siden forrige arbeidsdag){r}
+  Ferdig siden … · Nesten ferdig (PR-ene mine og hva de venter på) · Står fast (blokkert, eller for lenge i Doing) ·
+  I gang · Neste i sprinten (mitt, ikke startet). Leses når fanen åpnes og hvert minutt mens den er åpen.
+  Sammendrag     øverst, fra Claude: gjort, gjør nå, skal gjøre. Skrives når fanen åpnes første gang i dag, og igjen når
+                 lista er endret og det er over et kvarter gammelt. Bygger bare på lista under.
+  enter          o åpne · c kopier alt til Teams · s bare sammendraget · w skriv det på nytt. Hele teamet: `standup`; dette i shell: `standup meg`
 
 {b}FLEET, LISTA{r}
   Work items   tildelt meg, state To Do eller Doing. Doing først (●, To Do ○), så ▸/▾ på kart/spec. Tickets: ○ ledig ▶ tatt ⏸ blokkert ✓ done.
