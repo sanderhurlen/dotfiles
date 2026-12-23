@@ -66,9 +66,6 @@ import unicodedata
 import urllib.parse
 import uuid
 
-os.environ.setdefault("WF_ORG", "Hussoppen")
-os.environ.setdefault("WF_PROJECT", "Visense")
-
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 from ado import TTY, Ado, HttpError, bold, cyan, dim, green, red, request, sh, yellow
 
@@ -1833,6 +1830,9 @@ def log_tui(scr, ctx, done):
 
 
 def main():
+    # here, not at import: fleet loads this file, and its agents would inherit them
+    os.environ.setdefault("WF_ORG", "Hussoppen")
+    os.environ.setdefault("WF_PROJECT", "Visense")
     p = argparse.ArgumentParser(prog="ops", description="Operations-møtet: boardet i FigJam, tiltakene i ADO.")
     sub = p.add_subparsers(dest="cmd")
     ne = sub.add_parser("neste", aliases=["ny"], help="før møtet: ny referat-side fra riktig mal, med tiltakslogg")

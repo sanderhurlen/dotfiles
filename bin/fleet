@@ -40,10 +40,10 @@
 # default ~/visense), else in the first root. Named for what they work on and their role:
 # fleet-wi-<id>-<role> / fleet-pr-<id>-<role> (fleet-pr-7012-fix, fleet-pr-6966-review), so every
 # agent on a PR or work item shows on its row and goes when it does.
-# Three tabs (1/2/3, or tab for the next) and two only 4 and 5 open: «fleet», the list; «tower», what waits for me — mail and Teams; «solar», my merged
+# Three tabs (1/2/3, or tab for the next) and three only 4, 5 and 6 open: «fleet», the list; «tower», what waits for me — mail and Teams; «solar», my merged
 # PRs that aren't in prod yet, by repo (ado/solar.py), approved from there; «chores» (4), my launchd jobs, the audits
-# (`chores vuln|hygiene`) and how each repo stands; «standup» (5), what is mine since the last workday (`standup meg`). Mail and Teams text is never written to screen.txt/state.json, only counts.
-# TUI: ? what fleet does · 1/2/3/4/5 fleet/tower/solar/chores/standup · ↑↓/jk move · enter (or m) actions for the row, starting its agent on top · →/← unfold/fold a map, spec or iteration · o open · a all PRs · ←/→ in the PR list: reviewed PRs · A autopilot · J launchd jobs · r refresh · q quit
+# (`chores vuln|hygiene`) and how each repo stands; «standup» (5), what is mine since the last workday (`standup meg`); «ops» (6), the Operations meeting and its tiltak (bin/ops). Mail and Teams text is never written to screen.txt/state.json, only counts.
+# TUI: ? what fleet does · 1–6 fleet/tower/solar/chores/standup/ops · ↑↓/jk move · enter (or m) actions for the row, starting its agent on top · →/← unfold/fold a map, spec or iteration · o open · a all PRs · ←/→ in the PR list: reviewed PRs · A autopilot · J launchd jobs · r refresh · q quit
 
 import argparse
 import concurrent.futures
@@ -77,7 +77,7 @@ from tower import innboks
 from tower.config import data_rot
 from tower.handlinger import UTSETT_VALG, utsett_til
 
-wf, wp, wr, wi, chores, standup = (load(n) for n in ("wf", "wp", "wr", "wi", "chores", "standup"))
+wf, wp, wr, wi, chores, standup, ops = (load(n) for n in ("wf", "wp", "wr", "wi", "chores", "standup", "ops"))
 A, rest, me = wp.A, wr.rest, wr.me
 
 STATES = ("Doing", "To Do")
@@ -86,8 +86,9 @@ REFRESH = 15  # seconds between data refreshes
 SOLAR = 60    # seconds between solar's: merged PRs, their runs
 CHORES = 60   # seconds between reads of the launchd jobs and chores.json
 STANDUP = 60  # seconds between standup's reads, only while its tab is open
+OPS, OPS_AWAY = 120, 600  # seconds between ops' reads, with its tab open and for the count in the bottom line
 TABS = ("fleet", "tower", "solar")  # in the order the tab key takes them
-ALL_TABS = TABS + ("chores", "standup")  # by number; these two are only reached by their own
+ALL_TABS = TABS + ("chores", "standup", "ops")  # by number; these are only reached by their own
 SKIP = "--dangerously-skip-permissions"  # every agent fleet starts, and every one dispatched from agent view
 WRITE = 15    # seconds between state file writes
 RECEIPT = 5   # seconds the bottom line shows how what I did went, before the keys are back
@@ -3441,6 +3442,123 @@ def standup_menu(x, sections, got, write):
         ("w", "skriv sammendraget på nytt", write, False)])
 
 
+# ── ops ─────────────────────────────────────────────────────────────────────
+# The sixth tab, only by its number: the weekly Operations meeting and its open tiltak. bin/ops reads and writes them;
+# here a tiltak changes in ADO only, and the board's tiltakslogg gets it from `ops watch` or the next `ops neste`.
+
+OPS_BIN = os.path.join(os.path.dirname(WI), "ops")
+
+
+class Tiltak:
+    def __init__(self, t, mine=False):
+        self.t, self.mine, self.key, self.url = t, mine, f"ops-{t['id']}", f"{ops.ITEM}{t['id']}"
+
+    @property
+    def late(self):
+        return bool(self.t["due"]) and self.t["due"] < ops.today()
+
+
+class Meeting:
+    """Where the meeting stands, and the step that comes next: neste, lukk, or None when there's nothing to do yet."""
+    key = "ops-meeting"
+
+    def __init__(self, ctx):
+        self.url, self.next, self.step, self.late, self.tone = ops.BOARD, ctx.next, None, False, "dim"
+        if ctx.board_err:
+            self.text = "vet ikke, boardet ble ikke lest"
+            return
+        last = max((r[2] for r in ctx.referat if r[2] and r[2] <= ops.today()), default=None)
+        held = last and last not in ctx.closed  # only the last one, as `ops lukk`: the old ones never got a wiki page
+        d = last if held else ctx.next
+        if page := d and ctx.page_for(d):
+            self.url += f"?node-id={page[0].replace(':', '-')}"
+        if held:
+            self.step, self.late, self.tone = "lukk", d < ops.today(), "yellow"
+            self.text = f"{ops.day(d)} er ikke lukket" if self.late else "i dag · lukk etterpå"
+        elif page:
+            self.text, self.tone = f"{ops.day(d)} · siden er klar", "green"
+        else:
+            self.step, self.tone = "neste", "yellow"
+            self.text = f"{ops.day(d)} · siden er ikke laget"
+
+
+def read_ops():
+    """(meeting, [Tiltak], error): mine first, then by due date."""
+    ctx = ops.Ctx(need_board=False)
+    my = me()[1]
+    ts_ = [Tiltak(t, ops.members.get(t["who"], "").lower() == my) for t in ctx.items]
+    return Meeting(ctx), sorted(ts_, key=lambda x: (not x.mine, ops.sort_key(x.t))), ctx.board_err
+
+
+def ops_attention(meeting, tiltak):
+    """What the bottom line counts: tiltak past their date, and a meeting nobody closed."""
+    return sum(x.late and x.t["state"] != "Done" for x in tiltak) + bool(meeting and meeting.late)
+
+
+def ops_lines(meeting, tiltak, at=0.0, error=""):
+    """[(parts, row | None)] for the tab, like lines()."""
+    out = [([("⚠ ", "yellow"), (error, "yellow")], None)] if error else []
+    if not at:
+        return out or [([("  henter …", "dim")], None)]
+    head = lambda title, tone, n="": ([("━━ ", tone), (title, "bold"), (f"  {n}", tone), (" ", None), ("", "rule")], None)
+    out += [head("Møtet", "cyan"), ([("  ● ", meeting.tone), (meeting.text, "flex")], meeting)]
+    sunday = ops.today() + datetime.timedelta(days=6 - ops.today().weekday())
+    open_ = [x for x in tiltak if x.t["state"] != "Done"]  # done here a moment ago: gone before the next read
+    now = [x for x in open_ if not x.late and x.t["due"] and x.t["due"] <= sunday]
+    for title, tone, xs in (("Forfalt", "red", [x for x in open_ if x.late]), ("Denne uka", "yellow", now),
+                            ("Senere", "blue", [x for x in open_ if not x.late and x not in now])):
+        if not xs:
+            continue
+        out += [([], None), head(title, tone, len(xs))]
+        for x in xs:
+            t = x.t
+            who = t["who"] if t["who"] not in ("", "Ikke satt") else "ingen eier"
+            out.append(([("  ● " if t["state"] == "Doing" else "  ○ ", "cyan" if t["state"] == "Doing" else "dim"),
+                         (f"#{t['id']:<6} ", "dim"), (t["title"], "flex"), ("", "fill"),
+                         (f"  {fit(who, 18):<18}", "green" if x.mine else "yellow" if who == "ingen eier" else "dim"),
+                         (f"  {ops.day(t['due']) if t['due'] else 'uten frist':<11}", "red" if x.late else "dim")], x))
+    return out if open_ else out + [([], None), ([("  ingen åpne tiltak", "dim")], None)]
+
+
+def ops_run(step):
+    """`ops neste` or `ops lukk` in this terminal: it shows its plan and asks before it writes."""
+    subprocess.run(["sh", "-c", '"$0" "$1"; printf "\\n[enter] tilbake til fleet "; read -r _', OPS_BIN, step])
+    return ""
+
+
+def ops_state(x, to):
+    ops.set_state(x.t["id"], to)
+    x.t["state"] = to
+    return f"✓ #{x.t['id']} → {to}"
+
+
+def ops_later(x, meeting):
+    """The date «utsett» gives: a week on, or the next meeting when that is past too or there's no date."""
+    to = x.t["due"] and x.t["due"] + ops.WEEK
+    return to if to and to >= ops.today() else meeting.next or ops.today() + ops.WEEK
+
+
+def ops_due(x, to):
+    ops.set_due(x.t["id"], to)
+    x.t["due"] = to
+    return f"✓ #{x.t['id']} frist {ops.day(to)}"
+
+
+def ops_menu(x, meeting):
+    """Like menu(), for a row in the ops tab."""
+    see = ("o", "åpne boardet" if x is meeting else "åpne i nettleseren", lambda: subprocess.run(["open", x.url]) and "", False)
+    if x is meeting:
+        steps = [("n", "lag siden til neste møte (`ops neste`)", lambda: ops_run("neste"), "shell"),
+                 ("l", "lukk møtet: Utfall → ADO, referat → wiki (`ops lukk`)", lambda: ops_run("lukk"), "shell")]
+        first = [o for o in steps if x.step and o[0] == x.step[0]]
+        return f"Operations-møtet · {x.text}", first + [see] + [o for o in steps if o not in first]
+    to, swap = ops_later(x, meeting), "To Do" if x.t["state"] == "Doing" else "Doing"
+    return f"#{x.t['id']} {x.t['title'][:50]}", [
+        see, ("x", "løst", lambda: ops_state(x, "Done"), False),
+        ("u", f"utsett til {ops.day(to)}", lambda: ops_due(x, to), False),
+        ("d", f"sett til {swap}", lambda: ops_state(x, swap), False)]
+
+
 def status_menu(w):
     return (f"#{w.id} status", [(str(n), st + ("  (nå)" if st == w.state else ""),
                                  lambda st=st: set_state(w, st), False)
@@ -3473,13 +3591,14 @@ TONES = {"green": ((114, 2), None, ""), "red": ((203, 1), None, ""), "yellow": (
          **{f"H{i}": (c, None, "") for i, c in enumerate(_HUES)}}
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 ANIM, SEA_W = 3, 13
-SAILS = {"fleet": "⛵", "tower": "🗼", "solar": "🔅", "chores": "🧽", "standup": "🙋"}  # what crosses the title's sea, per tab; each two cells wide
+SAILS = {"fleet": "⛵", "tower": "🗼", "solar": "🔅", "chores": "🧽", "standup": "🙋", "ops": "📋"}  # what crosses the title's sea, per tab; each two cells wide
 # the title's sea (trough → crest) and the glint over the name (its last colour is the name's at rest), per tab
 SEAS = {"fleet": ((24, 25, 31, 32, 38, 39, 45, 81), (231, 195, 159, 123, 117, 81)),       # blue
         "tower": ((54, 55, 91, 92, 98, 99, 135, 177), (231, 225, 219, 213, 177, 141)),    # purple
         "solar": ((94, 130, 166, 172, 208, 214, 215, 220), (231, 230, 229, 222, 215, 208)),  # orange
         "chores": ((238, 240, 242, 244, 246, 248, 250, 252), (231, 255, 254, 252, 250, 248)),  # grey
-        "standup": ((22, 28, 29, 34, 35, 41, 78, 114), (231, 194, 157, 156, 120, 114))}  # green
+        "standup": ((22, 28, 29, 34, 35, 41, 78, 114), (231, 194, 157, 156, 120, 114)),  # green
+        "ops": ((88, 124, 125, 161, 162, 168, 204, 211), (231, 225, 224, 218, 211, 204))}  # pink
 SECTION = {"urgent": "red", "ready": "green", "wait": "yellow", "work": "yellow", "review": "magenta", "mine": "green", "warn": "yellow", "orphan": "red",
            "moving": "cyan", "short": "red", "jobs": "cyan", "audits": "magenta", "repos": "green"}
 
@@ -4155,6 +4274,7 @@ def tui(scr, a, engine):
     sun, sun_wake = ([], [], 0.0), threading.Event()  # solar: (batches, errors, when read)
     house, house_wake = (([], [], []), 0.0, ""), threading.Event()  # chores: (read_chores(), when, error)
     stand, stand_wake = ([], 0.0, "", {}, False), threading.Event()  # standup: (sections, when, error, summary, writing)
+    board, board_wake = (None, [], 0.0, ""), threading.Event()  # ops: (meeting, tiltak, when, error)
     rewrite = threading.Event()  # w: write the summary now, though it isn't due
     inn, inn_at = innboks.Innboks(), 0.0  # tower's mail and Teams, read every second
     pilot = Pilot(on=not a.no_autopilot)
@@ -4175,6 +4295,8 @@ def tui(scr, a, engine):
             house_wake.set()
         elif to == "standup":
             stand_wake.set()
+        elif to == "ops":
+            board_wake.set()
 
     def loader():
         nonlocal snap, loading
@@ -4239,6 +4361,18 @@ def tui(scr, a, engine):
             except (Exception, SystemExit) as e:  # keep what was read
                 stand = (stand[0], stand[1], f"standup: {e}", got, False)
 
+    def chair():
+        nonlocal board
+        while True:
+            try:
+                meeting, tiltak, error = read_ops()
+                board = (meeting, tiltak, time.time(), error)
+            except (Exception, SystemExit) as e:  # keep what was read
+                board = (*board[:3], f"ops: {e}")
+            while not board_wake.wait(OPS) and tab != "ops" and time.time() - board[2] < OPS_AWAY:
+                pass
+            board_wake.clear()
+
     def write_summary():
         rewrite.set()
         stand_wake.set()
@@ -4246,6 +4380,7 @@ def tui(scr, a, engine):
 
     threading.Thread(target=loader, daemon=True).start()
     threading.Thread(target=scribe, daemon=True).start()
+    threading.Thread(target=chair, daemon=True).start()
     threading.Thread(target=keeper, daemon=True).start()
     threading.Thread(target=sunrise, daemon=True).start()
     on_screen = []  # titles(), read every second
@@ -4286,6 +4421,8 @@ def tui(scr, a, engine):
             threading.Timer(3, sun_wake.set).start()
         elif tab == "chores":
             house_wake.set()
+        elif tab == "ops":
+            board_wake.set()
 
     seen = None  # agent states at the last snapshot, for notifications
     ev, pend = Events(), []  # hook events; those of a session the list doesn't know yet, waiting for it
@@ -4348,10 +4485,11 @@ def tui(scr, a, engine):
         if ended:
             house_wake.set()
         results += bad
-        sun_, house_, stand_ = sun, house, stand  # the same ones for this frame
+        sun_, house_, stand_, board_ = sun, house, stand, board  # the same ones for this frame
         ls = turn_lines(turn, open_) if tab == "tower" else solar_lines(*sun_) if tab == "solar" else \
             chores_lines(*house_[0], open_, *house_[1:]) if tab == "chores" else \
-            standup_lines(*stand_, scr.getmaxyx()[1]) if tab == "standup" else lines(s, a.all, open_, a.reviewed)
+            standup_lines(*stand_, scr.getmaxyx()[1]) if tab == "standup" else ops_lines(*board_) if tab == "ops" else \
+            lines(s, a.all, open_, a.reviewed)
         rows = [x for _, x in ls if x is not None]
         keys_ = [x.key for x in rows]
         sel = keys_.index(key) if key in keys_ else max(0, min(sel, len(rows) - 1))
@@ -4420,11 +4558,14 @@ def tui(scr, a, engine):
         count = {"tower": turn.n, "solar": out_}
         if n := sum(x.j["status"] in ATTENTION for x in house_[0][0]):
             count["chores"] = f"⚠{n}"
+        if n := ops_attention(*board_[:2]):
+            count["ops"] = f"⚠{n}"
         tabs = " · ".join(f"{n} {t}" + (f" ({count[t]})" if count.get(t) else "") for n, t in enumerate(ALL_TABS, 1) if t != tab)
         keys = f"{tabs} · ↑↓ flytt · enter valg · o åpne · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "tower" else \
             f"{tabs} · ↑↓ flytt · enter valg · o åpne · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "solar" else \
             f"{tabs} · ↑↓ flytt · enter valg · →/← fold ut/inn repo · o åpne · ? hjelp · r oppdater · q avslutt" if tab == "chores" else \
             f"{tabs} · ↑↓ flytt · enter valg · o åpne · c kopier alt · s kopier sammendraget · w skriv det på nytt · ? hjelp · r oppdater · q avslutt" if tab == "standup" else \
+            f"{tabs} · ↑↓ flytt · enter valg · o åpne · ? hjelp · r oppdater · q avslutt" if tab == "ops" else \
             f"{tabs} · ↑↓ flytt · enter valg · →/← fold ut/inn kart/spec/iterasjon · o åpne · a {'mine' if a.all else 'alle'} PRer · K kø · A autopilot · J jobber · ? hjelp · r oppdater · q avslutt" \
                f"  ·  {short(OUT)}/screen.txt"
         if edit:
@@ -4530,6 +4671,7 @@ def tui(scr, a, engine):
             sun_wake.set()
             house_wake.set()
             stand_wake.set()
+            board_wake.set()
         elif k == ord("K"):
             try:
                 pop = queue_menu(pilot, s)
@@ -4565,6 +4707,11 @@ def tui(scr, a, engine):
         elif tab == "solar":
             if k in (10, 13, curses.KEY_ENTER, ord("m")):
                 pop = solar_menu(cur, sun_[0], s.agents)
+            elif k == ord("o"):
+                act(lambda: subprocess.run(["open", cur.url]) and "")
+        elif tab == "ops":
+            if k in (10, 13, curses.KEY_ENTER, ord("m")):
+                pop = ops_menu(cur, board_[0])
             elif k == ord("o"):
                 act(lambda: subprocess.run(["open", cur.url]) and "")
         elif tab == "standup":
@@ -4857,7 +5004,7 @@ GUIDE = """\
 
 {b}ORG{r}  {org} (alle prosjekter)
 
-{b}TOWER{r}  {d}(1 fleet, 2 tower, 3 solar, 4 chores, 5 standup; tab tar neste av de tre første: fleet, lista under, tower, mail og Teams som venter på meg, og solar; navnet i toppen sier hvor jeg er){r}
+{b}TOWER{r}  {d}(1 fleet, 2 tower, 3 solar, 4 chores, 5 standup, 6 ops; tab tar neste av de tre første: fleet, lista under, tower, mail og Teams som venter på meg, og solar; navnet i toppen sier hvor jeg er){r}
   Haster         det triagen til tower sier haster, mail og Teams
   Utkast         klare til å gå gjennom: ✉ mail og ◆ Teams (utkast på PR-er: enter → p på raden i fleet)
   Du må svare    ✉ mail og ◆ Teams der noen venter på deg og utkastet mangler, skrives eller feilet
@@ -4897,6 +5044,13 @@ GUIDE = """\
   Sammendrag     øverst, fra Claude: gjort, gjør nå, skal gjøre. Skrives når fanen åpnes første gang i dag, og igjen når
                  lista er endret og det er over et kvarter gammelt. Bygger bare på lista under.
   enter          o åpne · c kopier alt til Teams · s bare sammendraget · w skriv det på nytt. Hele teamet: `standup`; dette i shell: `standup meg`
+
+{b}OPS{r}  {d}(bare med 6, ikke tab; ⚠n i bunnlinja er forfalte tiltak og et møte som ikke er lukket){r}
+  Møtet          hva som er neste steg. enter → n lag siden (`ops neste`) · l lukk (`ops lukk`) · o boardet. De kjører
+                 her i terminalen, viser planen og spør før de skriver.
+  Tiltak         alle åpne: Forfalt · Denne uka · Senere (og uten frist), mine øverst (grønt navn), ● er Doing
+                 enter → o åpne · x løst · u utsett en uke, eller til neste møte når det også er passert · d Doing/To Do
+                 Endres i ADO med en gang. Tiltaksloggen på boardet får det fra `ops watch` eller neste `ops neste`.
 
 {b}FLEET, LISTA{r}
   Work items   tildelt meg, state To Do eller Doing. Doing først (●, To Do ○), så ▸/▾ på kart/spec. Tickets: ○ ledig ▶ tatt ⏸ blokkert ✓ done.
