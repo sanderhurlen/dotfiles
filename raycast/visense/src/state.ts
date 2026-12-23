@@ -107,7 +107,7 @@ export function attention(m: MyPr): string[] {
   return m.todo.filter((t) => !builds.has(t));
 }
 
-/** A blocking build is queued or running — fleet's ◌. Reviewer policies wait in «queued» too, so only builds count. */
+/** A blocking build is queued or running — fleet's ◐. Reviewer policies wait in «queued» too, so only builds count. */
 export function building(m: MyPr): boolean {
   return (m.policies ?? []).some((p) => p.build && p.blocking && ["queued", "running"].includes(p.status));
 }

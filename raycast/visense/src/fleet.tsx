@@ -142,11 +142,19 @@ function MyPrItem({ m, act, refresh }: { m: MyPr; act: Act; refresh: ReactNode }
   return (
     <List.Item
       icon={
-        attention(m).length
-          ? { source: Icon.XMarkCircle, tintColor: Color.Red }
-          : building(m)
-            ? { value: Icon.CircleEllipsis, tooltip: "bygget kjører" }
-            : Icon.Circle
+        m.draft
+          ? {
+              value: {
+                source: "circle-dashed.svg",
+                tintColor: attention(m).length ? Color.Red : Color.SecondaryText,
+              },
+              tooltip: "draft",
+            }
+          : attention(m).length
+            ? { source: Icon.XMarkCircle, tintColor: Color.Red }
+            : building(m)
+              ? { value: { source: Icon.CircleProgress50, tintColor: Color.Blue }, tooltip: "bygget kjører" }
+              : Icon.Circle
       }
       title={m.title}
       subtitle={`!${m.id} ${m.repo}${m.autoComplete ? " ↯" : ""}`}

@@ -132,6 +132,11 @@ class PR:
             s in ("approved", "notApplicable") for _, s, b in self.policies if b)
 
     @property
+    def building(self):
+        """A blocking build is queued or running. Reviewer policies wait in «queued» too, so only builds count."""
+        return any(b and s in ("queued", "running") and n in self.builds for n, s, b in self.policies)
+
+    @property
     def state(self):
         return "draft" if self.draft else "conflicts" if self.conflicts else "auto" if self.auto \
             else "ready" if self.ready else "active"

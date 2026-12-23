@@ -462,7 +462,7 @@ def mine(c):
     for p in prs:
         notes = pr_notes(p, c, now)
         tone = "red" if {"konflikt", "bygg ✗"} & set(notes) else "green" if "klar" in notes else "dim" if p.draft else "yellow"
-        almost.append(Line("◌", tone, f"!{p.id}", p.title, " · ".join([p.repo.removeprefix("visense-")] + notes),
+        almost.append(Line("◌" if p.draft else "◐" if p.building else "○", tone, f"!{p.id}", p.title, " · ".join([p.repo.removeprefix("visense-")] + notes),
                            f"{A().org}/{urllib.parse.quote(p.project)}/_git/{urllib.parse.quote(p.repo)}/pullrequest/{p.id}"))
     return [(t, ls) for t, ls in ((f"Ferdig siden {label}", done), ("Nesten ferdig", almost), ("Står fast", stuck),
                                   ("I gang", going), ("Neste i sprinten", next_)) if ls]
