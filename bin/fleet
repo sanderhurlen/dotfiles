@@ -37,7 +37,7 @@
 # default ~/visense), else in the first root. Named for what they work on and their role:
 # fleet-wi-<id>-<role> / fleet-pr-<id>-<role> (fleet-pr-7012-fix, fleet-pr-6966-review), so every
 # agent on a PR or work item shows on its row and goes when it does.
-# Three tabs (1/2/3, or tab for the next) and one only 4 opens: «fleet», the list; «tower», what waits for me — mail and Teams, PR drafts; «solar», my merged
+# Three tabs (1/2/3, or tab for the next) and one only 4 opens: «fleet», the list; «tower», what waits for me — mail and Teams; «solar», my merged
 # PRs that aren't in prod yet, by repo (ado/solar.py), approved from there; «chores» (4), my launchd jobs, the audits
 # (`chores vuln|hygiene`) and how each repo stands. Mail and Teams text is never written to screen.txt/state.json, only counts.
 # TUI: ? what fleet does · 1/2/3/4 fleet/tower/solar/chores · ↑↓/jk move · enter (or m) actions for the row, starting its agent on top · →/← unfold/fold a map, spec or iteration · o open · a all PRs · ←/→ in the PR list: reviewed PRs · A autopilot · J launchd jobs · r refresh · q quit
@@ -91,7 +91,6 @@ RELEASED = os.path.join(OUT, "released.json")  # {id: unix time fleet unassigned
 ROOTS = [os.path.expanduser(p) for p in os.environ.get("FLEET_ROOTS", "~/visense").split(":") if p]
 HOME = ROOTS[0]
 WI = os.path.join(os.path.dirname(os.path.realpath(__file__)), "wi")
-WR = os.path.join(os.path.dirname(WI), "wr")
 TOWER = os.path.join(os.path.dirname(WI), "tower")
 PROJECTS = os.path.expanduser("~/.claude/projects")  # <cwd, non-alphanumerics as -> / <sessionId>.jsonl
 AGENTS = f"claude agents --cwd {shlex.quote(HOME)} {SKIP}"  # only sessions started under the first root
@@ -2701,7 +2700,7 @@ def row_menu(x, pilot=None, agents_=None):
 
 
 # ── tower ───────────────────────────────────────────────────────────────────
-# The other tab: everything that waits for me, whatever it comes from. Mail and Teams are tower's: fleet reads
+# The other tab: the mail and Teams that wait for me (PR drafts are in the fleet tab). They are tower's: fleet reads
 # them from tower.db and orders what I choose there (tower/innboks.py), `tower motor` does it. What a message says stays
 # in this terminal: screen.txt and state.json only get the counts.
 
@@ -2787,23 +2786,6 @@ class Post:
         return "utkastet er kopiert, lim inn i chatten" if copied else ""
 
 
-class Drafted:
-    """A PR (Review | Mine) with a draft I haven't posted."""
-    def __init__(self, r, draft):
-        self.x, self.draft, self.id, self.key = r, draft, r.id, f"tur-{r.key}"
-        self.title, self.url = r.title, r.url
-
-    def open(self):
-        return subprocess.run(["open", self.url]) and ""
-
-
-def open_agent(name, sid):
-    """sid: the short id `claude attach` takes."""
-    if subprocess.run([ATTACH_SH, sid], capture_output=True).returncode:
-        raise RuntimeError(f"{name}: kunne ikke åpne et vindu — kjør `claude attach {sid}`")
-    return ""
-
-
 class Info:
     """The line at the bottom: mail I'm only informed by, folded."""
     id = "info"
@@ -2815,7 +2797,7 @@ class Info:
 
 class Turn:
     """What waits for me: urgent, ready (a draft to go through), waiting (an answer from me).
-    Agents that wait are in the fleet tab only."""
+    Mail and Teams only: PR drafts and agents that wait are in the fleet tab."""
     def __init__(self, urgent=(), ready=(), waiting=(), info=(), errors=()):
         self.urgent, self.ready, self.waiting = list(urgent), list(ready), list(waiting)
         self.info, self.errors = Info(list(info)), list(errors)
@@ -2825,7 +2807,7 @@ class Turn:
         return len(self.urgent) + len(self.ready) + len(self.waiting)
 
 
-def my_turn(snap, inn, errors=None):
+def my_turn(inn, errors=None):
     t = Turn(errors=inn.feil if errors is None else errors)
     now = time.time()
     for s in inn.saker:
@@ -2845,29 +2827,17 @@ def my_turn(snap, inn, errors=None):
     t.info = Info(sorted(t.info.posts, key=lambda p: p.at, reverse=True))
     for ps in (t.urgent, t.ready, t.waiting):
         ps.sort(key=lambda p: p.at)  # who has waited longest first
-    drafted = set()
-    for r in snap.prs + snap.mine:
-        try:
-            d = wr.load_draft(r.id)
-        except RuntimeError:  # malformed: the PR's own menu says so
-            continue
-        if d and not d.get("posted") and r.id not in drafted:
-            drafted.add(r.id)
-            t.ready.append(Drafted(r, d))
     return t
 
 
 def turn_row(x):
-    """One line: what it is, who or which, what it wants, what's ready, how long it has waited."""
-    if isinstance(x, Post):
-        s = x.s
-        chip = ("✗ " + fit(s.feil, 40), "red") if s.feil else ("✗ triage feilet", "red") if s.triage_feil \
-            else ("✎ skriver", "cyan") if s.skriver or s.bestilt == "utkast" else ("utkast", "green") if s.utkast \
-            else ("mangler utkast", "yellow") if s.svar else None
-        return [("◆ " if x.teams else "✉ ", "magenta" if x.teams else "blue"), (f"{fit(s.hvem, 16):<16}  ", hue(s.hvem)),
-                (x.title, "flex"), ("", "fill")] + ([("  ", None), chip] if chip else []) + [(f"  {post_age(x.at):>4}", "dim")]
-    return [("⇄ ", "green"), (f"{f'!{x.id}':<16}  ", "bold"), (x.title, "flex"), ("", "fill"),
-            (f"  {fit(wr.draft_line(x.draft), 40)}", "green"), (" " * 6, None)]
+    """One line: mail or Teams, who, what they want, what's ready, how long they have waited."""
+    s = x.s
+    chip = ("✗ " + fit(s.feil, 40), "red") if s.feil else ("✗ triage feilet", "red") if s.triage_feil \
+        else ("✎ skriver", "cyan") if s.skriver or s.bestilt == "utkast" else ("utkast", "green") if s.utkast \
+        else ("mangler utkast", "yellow") if s.svar else None
+    return [("◆ " if x.teams else "✉ ", "magenta" if x.teams else "blue"), (f"{fit(s.hvem, 16):<16}  ", hue(s.hvem)),
+            (x.title, "flex"), ("", "fill")] + ([("  ", None), chip] if chip else []) + [(f"  {post_age(x.at):>4}", "dim")]
 
 
 def turn_lines(t, open_=()):
@@ -2904,34 +2874,13 @@ def later_menu(x):
                            for k, label in UTSETT_VALG.items()])
 
 
-def go_through(r):
-    """The draft in less, then [y/N] to post it, in this terminal while the TUI is suspended."""
-    subprocess.run(["sh", "-c", f"CLICOLOR_FORCE=1 {shlex.quote(WR)} draft {r.id} | less -RFX"])
-    d = wr.load_draft(r.id)
-    if not d or d.get("posted"):
-        return "utkastet er alt postet"
-    try:
-        ok = input(f"\n[y/N] Post på !{r.id}: {wr.draft_line(d)}? ").strip().lower() == "y"
-    except (EOFError, KeyboardInterrupt):
-        ok = False
-    return wr.post(r.id) if ok else ""
-
-
-def turn_menu(x, pilot=None, agents_=None, snap=None):
+def turn_menu(x):
     """Like menu(), for a row in the tower tab; the top one is what I usually do."""
     if isinstance(x, Info):
         n = len(x.tidy)
         return (f"{len(x.posts)} til info", [("v", "vis / skjul", None, "fold")] + ([
             ("x", f"rydd de {n} foreslåtte", lambda: order(x.tidy, "arkiver", done=f"✓ rydder {n}"),
              f"Rydd {n} mail{'er' if n > 1 else ''} (lest, til Slettede elementer)?")] if n else []))
-    if isinstance(x, Drafted):
-        r = x.x
-        _, rest = menu(r, pilot, agents_)
-        ag = [n for n in (agents_ or {}) if owner(n) == r.key and snap and snap.ids.get(n)]
-        return (f"!{r.id} {r.title[:50]}", [
-            ("s", "se gjennom og post", lambda: go_through(r), "shell"),
-            *([("e", f"åpne agenten ({role_of(ag[0])})", lambda: open_agent(ag[0], snap.ids[ag[0]]), False)]
-              if ag else []), *rest])
     s = x.s
     write = lambda text="": order([x], "utkast", text.strip(), "✎ skriver utkast")
     busy = s.skriver or s.bestilt
@@ -4091,7 +4040,7 @@ def tui(scr, a, engine):
             except (sqlite3.Error, OSError, ValueError) as e:
                 if "locked" not in str(e):  # tower writes: keep what we have, read again in a second
                     inn = innboks.Innboks(feil=(f"tower.db: {e}",), finnes=True)
-        turn = my_turn(s, inn, engine.errors(inn))
+        turn = my_turn(inn, engine.errors(inn))
         if s.at and not s.error:  # a failed fetch has no items: leave the folds as they are
             want = open_folds(s, on_screen)
             inside = {getattr(getattr(cur, a_, None), "id", None) for a_ in ("parent", "iteration")}
@@ -4301,7 +4250,7 @@ def tui(scr, a, engine):
             continue
         elif tab == "tower":
             if k in (10, 13, curses.KEY_ENTER, ord("m")):
-                pop = turn_menu(cur, pilot, s.agents, s)
+                pop = turn_menu(cur)
             elif isinstance(cur, Info) and k in (ord(" "), curses.KEY_RIGHT, curses.KEY_LEFT, ord("h"), ord("l")):
                 unfold = k in (curses.KEY_RIGHT, ord("l")) or k == ord(" ") and cur.key not in open_
                 open_ = open_ | {cur.key} if unfold else open_ - {cur.key}
@@ -4575,9 +4524,9 @@ GUIDE = """\
 
 {b}ORG{r}  {org} (alle prosjekter)
 
-{b}TOWER{r}  {d}(1 fleet, 2 tower, 3 solar, 4 chores; tab tar neste av de tre første: fleet, lista under, tower, mail, Teams og utkast som venter på meg, og solar; navnet i toppen sier hvor jeg er){r}
+{b}TOWER{r}  {d}(1 fleet, 2 tower, 3 solar, 4 chores; tab tar neste av de tre første: fleet, lista under, tower, mail og Teams som venter på meg, og solar; navnet i toppen sier hvor jeg er){r}
   Haster         det triagen til tower sier haster, mail og Teams
-  Utkast         klare til å gå gjennom: ✉ mail, ◆ Teams, ⇄ PR (review eller svar i trådene mine)
+  Utkast         klare til å gå gjennom: ✉ mail og ◆ Teams (utkast på PR-er: enter → p på raden i fleet)
   Du må svare    ✉ mail og ◆ Teams der noen venter på deg og utkastet mangler, skrives eller feilet
                  Teams vises først når noen har ventet 1 time, unntatt når det haster eller jeg har bedt om utkastet
   til info       nederst, foldet (→/← eller space): mail som ikke trenger svar; enter → x rydder de foreslåtte
@@ -4585,7 +4534,6 @@ GUIDE = """\
                    mail     o åpne (kladden) i Outlook · w skriv utkast · i med instruks · a avvis · u utsett · x rydd
                    Teams    o åpne chatten; med utkast i en 1:1 står teksten ferdig i skrivefeltet, i en gruppe
                             kopieres den · w/i skriv utkast · a ferdig (til neste melding) · u utsett
-                   PR       s se gjennom, så [y/N] post · e åpne agenten · resten som i fleet
   o              åpner der jeg svarer. Fleet sender aldri mail eller Teams-meldinger.
   Fleet kjører `tower motor` i bakgrunnen: den henter, triagerer, skriver og lærer av svarene. Den stopper med fleet.
   Sluttet innloggingen å virke: `tower login`. Fleet leser tower.db og bestiller det jeg velger. Kommer det en ny

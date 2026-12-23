@@ -19,7 +19,6 @@ def fleet(tmp_path, monkeypatch):
     f = load("fleet")
     monkeypatch.setenv("TOWER_DATA", str(tmp_path))
     monkeypatch.setattr(f, "OUT", str(tmp_path / "out"))
-    monkeypatch.setattr(f.wr, "load_draft", lambda id: None)
     return f
 
 
@@ -42,8 +41,8 @@ def add(fleet):
     return add
 
 
-def turn(fleet, snap=None):
-    return fleet.my_turn(snap or fleet.Snapshot(), innboks.les(fleet.tower_db()))
+def turn(fleet):
+    return fleet.my_turn(innboks.les(fleet.tower_db()))
 
 
 def who(posts):
@@ -112,15 +111,6 @@ def test_menus_have_the_usual_action_on_top_and_one_key_each(fleet, add):
     assert keys == {"Klar": "owiaux", "Uten": "wioaux", "Brev": "owiaux", "Chat": "owiau"}  # nothing to tidy in Teams
     tidy = next(o for o in fleet.turn_menu(t.info)[1] if o[0] == "x")
     assert tidy[3]  # many at once: asks first
-
-
-def test_blocked_agents_stay_in_the_fleet_tab_their_drafts_do_not(fleet, monkeypatch):
-    r = type("R", (), {"id": 7, "key": "fleet-pr-7", "title": "t", "url": "u"})()
-    s = fleet.Snapshot(agents_={"fleet-pr-7-review": "blocked", "fleet-wi-9-go": "blocked", "fleet-wi-8-go": "working"})
-    s.mine = [r]
-    monkeypatch.setattr(fleet.wr, "load_draft", lambda id: {"vote": "wait", "comments": []})
-    t = turn(fleet, s)
-    assert [x.id for x in t.ready] == [7] and t.waiting == []
 
 
 def test_row_says_when_the_draft_is_missing(fleet, add):
