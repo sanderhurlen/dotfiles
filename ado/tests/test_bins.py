@@ -272,6 +272,7 @@ def stalled_pilot(fleet, tmp_path, monkeypatch, state):
     pilot.cfg = fleet.config()[0] | {"notify": {"start": False, "done": False, "blocked": False}}
     pilot.c = dict(fleet.DEFAULTS["autopilot"])
     pilot.on, pilot.queue, pilot.pending, pilot.procs, pilot.lock = True, [], {}, {}, object()
+    pilot.work, pilot.checks = fleet.Queue(str(tmp_path / "queue.json")), {}
     pilot.until = time.time() + 3600  # allowed outside working hours, so the test runs any time
     pilot.PATH = str(tmp_path / "autopilot.json")
     started = []
@@ -284,7 +285,7 @@ def red_pr(fleet, now, waiting=()):
     import datetime
     m = fleet.Mine.__new__(fleet.Mine)
     m.id, m.title, m.key, m.role, m.waiting = 7, "t", "fleet-pr-7", "fix", list(waiting)
-    m.pr = type("PR", (), {"draft": False, "conflicts": False, "expired": False, "raw": {"lastMergeSourceCommit": {"commitId": "abc"}},
+    m.pr = type("PR", (), {"draft": False, "ready": False, "conflicts": False, "expired": False, "raw": {"lastMergeSourceCommit": {"commitId": "abc"}},
                            "done_at": {"Build": datetime.datetime.fromtimestamp(now, datetime.timezone.utc)},
                            "policies": [("Build", "rejected", True)]})()
     return m
@@ -742,7 +743,7 @@ def test_fleet_enter_shows_every_action_with_the_rows_agent_on_top(monkeypatch):
     monkeypatch.setattr(fleet, "untriaged", lambda x: isinstance(x, fleet.Work))
     started = []
     monkeypatch.setattr(fleet, "launch", lambda x, *a: started.append(x) or "")
-    pilot = N(lock=True, load=lambda: {"muted": []})
+    pilot = N(lock=True, load=lambda: {"muted": []}, work=N(read=dict))
     base = dict(id=7, title="t", key="fleet-pr-7", url="u", repo="r", project="P", source="s", target="main", who="x",
                 items={9}, threads=0, votes=[], waiting=[], group=None, go=None)
 
@@ -754,7 +755,8 @@ def test_fleet_enter_shows_every_action_with_the_rows_agent_on_top(monkeypatch):
     pr = N(expired=True, conflicts=False, done_at={}, builds=[], policies=[], raw={}, draft=False)
     mine, review = row(fleet.Mine, pr=pr, role="fix"), row(fleet.Review, pr=pr, vote=0, role="review")
     work = row(fleet.Work, key="fleet-wi-7", prs=[], trees=[("/a", "/b")], children=[], parent=None, status=None,
-               it=N(id=7, title="t", type="Bug", state="To Do", kind=None, tags=[], assignee=None, url="u"))
+               it=N(id=7, title="t", type="Bug", state="To Do", kind=None, tags=[], assignee=None, url="u",
+                      is_map=False, is_spec=False, links=lambda rel: []))
     for cls, p in ((fleet.Work, {"kind": "item", "decision": False, "skill": "/implement", "next": None,
                                  "prompt": "/implement 7", "type": "Bug", "state": "To Do"}),
                    (fleet.Mine, {"todo": [], "failing": []})):
@@ -764,7 +766,7 @@ def test_fleet_enter_shows_every_action_with_the_rows_agent_on_top(monkeypatch):
         _, opts = fleet.row_menu(x, pilot, {})
         keys = [o[0] for o in opts]
         assert keys[0] == top and len(set(keys)) == len(keys), keys
-        assert {"o", "e", "z", "n"} <= set(keys)
+        assert {"o", "e", "z", "n"} <= set(keys) and ("k" in keys) == (x is work)  # k: the work queue
         assert not opts[0][3]
         opts[0][2]()
         assert started.pop() is x

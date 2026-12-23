@@ -15,6 +15,8 @@
 #                            and triages new Issues/Bugs assigned to me (`wi triage --save`; enter → t to approve);
 #                            keeps the Mac from idle-sleeping while it runs (caffeinate -i);
 #                            shows `wp upkeep`'s pipeline-warning proposals: nothing is created until I accept one
+#                            work queue: enter → k on a work item; autopilot starts it when there's room, if
+#                            `wi solo` says an agent can do it alone (/solo-ticket → draft PR)
 #   fleet ls                 same list, printed once
 #   fleet go 8698            background agent on a work item: map → /wayfinder, else /implement
 #   fleet review 6966        background agent reviewing a PR: /review-pr → draft (`wr draft`)
@@ -96,6 +98,7 @@ PROJECTS = os.path.expanduser("~/.claude/projects")  # <cwd, non-alphanumerics a
 AGENTS = f"claude agents --cwd {shlex.quote(HOME)} {SKIP}"  # only sessions started under the first root
 EVENTS = os.path.join(OUT, "events.jsonl")  # what the agents' hooks report (fleet/event.sh), newest last
 EVENT_SH = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "fleet", "event.sh")
+GUARD = os.path.join(os.path.dirname(EVENT_SH), "guard.py")  # what the work queue's agents may not do
 ATTACH_SH = os.path.join(os.path.dirname(EVENT_SH), "attach.sh")  # a notification's click: the agent in a terminal
 HOOKED = os.environ.get("FLEET_HOOKS", "1") != "0"  # FLEET_HOOKS=0: start agents without the event hooks
 
@@ -863,12 +866,15 @@ def links(raw, mine_):
 NEEDS = ("permission_prompt", "agent_needs_input", "elicitation_dialog", "elicitation_url_dialog")  # Notification kinds that wait on me
 
 
-def hook_settings():
+def hook_settings(guard=False):
     """--settings for the agents fleet starts: fleet/event.sh on the events that say what an agent is
     doing, so fleet hears it when it happens instead of at the next refresh. Comes in addition to the
-    hooks in ~/.claude/settings.json."""
+    hooks in ~/.claude/settings.json. guard: also fleet/guard.py on every shell command (the work queue's agents)."""
     hook = [{"hooks": [{"type": "command", "command": f"{shlex.quote(EVENT_SH)} {shlex.quote(OUT)}", "timeout": 5}]}]
-    return json.dumps({"hooks": {ev: hook for ev in ("SessionStart", "Notification", "Stop", "SessionEnd")}})
+    hooks = {ev: hook for ev in ("SessionStart", "Notification", "Stop", "SessionEnd")} if HOOKED else {}
+    if guard:
+        hooks["PreToolUse"] = [{"matcher": "Bash", "hooks": [{"type": "command", "command": shlex.quote(GUARD), "timeout": 10}]}]
+    return json.dumps({"hooks": hooks})
 
 
 class Events:
@@ -1576,11 +1582,12 @@ def where_fix(m):
     return tree, None
 
 
-def plan(x, prompt=None, role=None):
+def plan(x, prompt=None, role=None, where=None):
     """(cwd, cmd) that starts the background agent for a Work, Mine, Review, or anything with
     where() → (cwd, worktree) and prompt (wp's failed runs). prompt: instead of the row's own;
     role: names the agent (agent_name), the row's own when None. A Review's own is autopilot's:
-    /code-review in a worktree, written as a draft."""
+    /code-review in a worktree, written as a draft. where: (cwd, worktree) the work queue has settled; its
+    agents work unattended, so they get the guard (hook_settings)."""
     if isinstance(x, Review) and not prompt:
         x = Auto(x)
     m = getattr(x, "x", x)
@@ -1590,7 +1597,9 @@ def plan(x, prompt=None, role=None):
             raise RuntimeError(f"{go.name} jobber fortsatt på {m.source} ({go.state})")
         return go.cwd, ["claude", SKIP, "--bg", "--resume", go.sid, "--fork-session", "-n", session_name(x)] \
             + (["--settings", hook_settings()] if HOOKED else []) + [prompt or x.prompt]
-    if hasattr(x, "where"):
+    if where:
+        cwd, wt = where
+    elif hasattr(x, "where"):
         cwd, wt = x.where()
         prompt = prompt or x.prompt
     elif isinstance(x, Work):
@@ -1604,7 +1613,8 @@ def plan(x, prompt=None, role=None):
     else:
         cwd, wt = where_review(x)
         cwd = cwd or HOME
-    cmd = ["claude", SKIP, "--bg", "-n", session_name(x, role)] + (["--settings", hook_settings()] if HOOKED else [])
+    cmd = ["claude", SKIP, "--bg", "-n", session_name(x, role)] \
+        + (["--settings", hook_settings(guard=bool(where))] if HOOKED or where else [])
     if wt:
         cmd += ["-w", wt]
     return cwd, cmd + [prompt]
@@ -1643,9 +1653,9 @@ def worktree_include(cwd):
     return f" · .worktreeinclude +{len(new)}"
 
 
-def launch(x, prompt=None, role=None):
+def launch(x, prompt=None, role=None, where=None):
     """Start the agent. Returns a one-line result; raises RuntimeError on failure."""
-    cwd, cmd = plan(x, prompt, role)
+    cwd, cmd = plan(x, prompt, role, where)
     trust(cwd)
     env = ""
     if "-w" in cmd:
@@ -1843,7 +1853,8 @@ def short(path):
 CONFIG = os.path.expanduser(os.environ.get("FLEET_CONFIG", "~/.config/fleet/config.toml"))
 DEFAULTS = {"autopilot": {"enabled": True, "triggers": ["review", "rereview", "build", "expired", "conflict", "comments", "triage"], "max_parallel": 2,
                           "backlog_hours": 24, "max_fix_attempts": 2, "hours": "07-17", "weekdays": "mon-fri",
-                          "blocked_minutes": 30, "stuck_minutes": 60, "group_minutes": 3},
+                          "blocked_minutes": 30, "stuck_minutes": 60, "group_minutes": 3,
+                          "queue_parallel": 1, "queue_pause_at": 3},
             "notify": {"start": True, "done": True, "blocked": True, "sound": False}}
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 BUSY = ("running", "working", "blocked")  # agent states that hold one of autopilot's slots
@@ -1975,6 +1986,62 @@ def triage_here(w):
     return f"🧭 #{w.id} → {r['proposal']['route']}" if r and r.get("applied") else ""
 
 
+# ── work queue ──────────────────────────────────────────────────────────────
+# Work items I put in a queue (enter → k) and autopilot starts when there's room, after fixes and reviews. Only
+# what an agent can finish alone: `wi solo` reads the item and says yes or no, which repo, and how to prove it; a no
+# never starts. The agent (/solo-ticket, claude/skills/solo-ticket) ends with a draft PR or with why there is none.
+
+
+class Queue:
+    """queue.json: {row key: {"at": when I queued it, "started": when its agent was, "error": why the check or the start
+    failed}}, in the order I queued them. A started one stays until its row leaves the list, so its agent and
+    draft PR are known as the queue's. The keys and the loader thread both write, so each change is one locked step."""
+    def __init__(self, path=None):
+        self.path, self.lock = path or os.path.join(OUT, "queue.json"), threading.Lock()
+
+    def read(self):
+        try:
+            with open(self.path) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def put(self, key, **entry):
+        """Set the row's entry; none: take it out."""
+        with self.lock:
+            q = self.read()
+            q.pop(key, None) if not entry else q.update({key: entry})
+            tmp = f"{self.path}.{os.getpid()}"
+            with open(tmp, "w") as f:
+                json.dump(q, f, indent=2)
+            os.replace(tmp, self.path)
+
+    def note(self, key, **more):
+        """Add to the row's entry, if I haven't taken it out in the meantime."""
+        if e := self.read().get(key):
+            self.put(key, **{**e, **more})
+
+
+def queueable(w):
+    """A row the queue is for: one item with something to build, not a map, a spec, an Issue with tasks under it, or a decision."""
+    return isinstance(w, Work) and w.kind == "item" and not w.folds and not w.decision
+
+
+def not_queued(w, agents_):
+    """Why the item can't go in the queue, whatever its text says, or ""."""
+    if w.it.hitl:
+        return "trenger deg (HITL)"
+    if w.prs:
+        return f"har alt PR !{w.prs[0].id}"
+    if agents_.get(agent_name(w)):
+        return f"har alt en agent ({agents_[agent_name(w)]})"
+    return "tatt av noen andre" if w.status == "tatt" else ""
+
+
+def solo_prompt(w, answer):
+    return f"/solo-ticket {w.id} {w.url} — {answer['verify']}"
+
+
 class Pilot:
     """Autopilot for one TUI. What must survive a restart — muted rows, what it started (one
     fingerprint per review, per PR commit for fixes), when it first saw an event, why a start
@@ -1993,6 +2060,8 @@ class Pilot:
         self.queue = []  # keys waiting for a slot or working hours, in start order
         self.pending = {}  # agent name: when launched, until `claude agents` lists it
         self.procs = {}  # key: (Popen, Work) of a `wi triage --save` running in the background
+        self.work = Queue()
+        self.checks = {}  # key: (Popen, Work) of a `wi solo` running in the background
         self.lock = None
         os.makedirs(OUT, exist_ok=True)
         f = open(os.path.join(OUT, "autopilot.lock"), "w")
@@ -2203,6 +2272,7 @@ class Pilot:
                 chips[x.key] = (f"🤖 feilet: {st['failed'][x.key]}", "red")
             free -= 0 if x.key in st["failed"] else 1
         self.triage(s, st, chips, work)
+        self.run_queue(s, chips, free)
         self.save(st)
         s.auto = chips
         s.autohead = self.header(s)
@@ -2249,6 +2319,92 @@ class Pilot:
             else:
                 self.spawn(w, st)
                 chips[k] = ("🔍 …", "cyan")
+
+    def enqueue(self, w, agents_):
+        """k on a row: into the queue, or out of it again when it hasn't started."""
+        e = self.work.read().get(w.key)
+        if e and not e.get("started"):
+            self.work.put(w.key)
+            return f"#{w.id} ute av køen"
+        if why := not_queued(w, agents_):
+            raise RuntimeError(f"#{w.id} {why}")
+        self.work.put(w.key, at=time.time())
+        return f"⏳ #{w.id} i kø, sjekker om den kan gjøres alene"
+
+    def check(self, w):
+        """Ask `wi solo` about the item, in the background."""
+        cmd = [WI, "solo", str(w.id)] + [a for p, r in sorted(clones()) for a in ("--repo", f"{p}/{r}")]
+        p = subprocess.Popen(cmd, cwd=HOME, env=wi_env(w), text=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+        self.checks[w.key] = (p, w)
+
+    def run_queue(self, s, chips, free):
+        """Check what's new in the queue and start the next one, free: the slots fixes and reviews left. One at a time
+        (queue_parallel), and none while queue_pause_at of my PRs wait for me: more PRs wouldn't get out sooner."""
+        rows = {w.key: w for w in s.items + [t for m in s.items for t in m.children]}
+        q = self.work.read()
+        for k in [k for k in q if k not in rows]:  # Done, or no longer mine
+            self.work.put(k)
+            del q[k]
+        for k, (p, w) in list(self.checks.items()):
+            if p.poll() is None:
+                continue
+            del self.checks[k]
+            err = p.stderr.read().strip().splitlines()
+            p.stderr.close()
+            if k in q and p.returncode:
+                q[k]["error"] = (err[-1] if err else f"wi exited {p.returncode}")[:60]
+                self.work.note(k, error=q[k]["error"])
+            elif k in q:
+                q[k]["checked"] = True
+                self.work.note(k, checked=True)
+        started = {k for k, e in q.items() if e.get("started")}
+        mine_ = [m for m in s.mine if m.pr.ready or m.pr.draft and any(f"fleet-wi-{i}" in started for i in m.items)]
+        names = [agent_name(rows[k]) for k in started]
+        room = self.c["queue_parallel"] - sum(n in self.pending or self.holds(s.agents.get(n), s.quiet.get(n)) for n in names)
+        n = 0
+        for k, e in sorted(q.items(), key=lambda x: x[1]["at"]):
+            w = rows[k]
+            if k in started:
+                continue
+            answer = (wi.solo_record(w.id) or {}).get("answer") if e.get("checked") else None
+            if e.get("error"):
+                chips[k] = (f"✗ kø: {e['error']}", "red")
+            elif k in self.checks:
+                chips[k] = ("🔍 kan den gjøres alene?", "cyan")
+            elif not answer:
+                if self.on and len(self.checks) < TRIAGE_PAR:
+                    self.check(w)
+                chips[k] = ("🔍 kan den gjøres alene?", "cyan")
+            elif not answer["solo"]:
+                chips[k] = (f"✋ ikke alene: {answer['why']}", "yellow")
+            elif why := not_queued(w, s.agents):
+                chips[k] = (f"✋ {why}", "yellow")
+            else:
+                n += 1
+                if w.status == "blokkert":
+                    chips[k] = ("⏳ i kø, blokkert", "dim")
+                elif not self.on:
+                    chips[k] = ("⏳ i kø, autopilot er av", "dim")
+                elif len(mine_) >= self.c["queue_pause_at"]:
+                    chips[k] = (f"⏳ i kø, {len(mine_)} PRer venter på deg", "dim")
+                elif not self.open_():
+                    chips[k] = (f"⏳ i kø til {self.opens()}", "dim")
+                elif free <= 0 or room <= 0:
+                    chips[k] = (f"⏳ {n} i kø", "dim")
+                else:
+                    try:
+                        main = clones().get(tuple(answer["repo"].split("/", 1)))
+                        if not main:
+                            raise RuntimeError(f"ingen lokal klone av {answer['repo']}")
+                        launch(w, solo_prompt(w, answer), where=(main, f"fleet-{w.id}"))
+                    except RuntimeError as x:
+                        self.work.note(k, error=str(x)[:60])
+                        chips[k] = (f"✗ kø: {str(x)[:60]}", "red")
+                        continue
+                    self.pending[agent_name(w)] = time.time()
+                    self.work.put(k, **{**e, "started": time.time()})
+                    free, room, n = free - 1, room - 1, n - 1
 
     def header(self, s):
         if not self.lock:
@@ -2325,6 +2481,16 @@ def pilot_options(p, x):
     now = ("n", "triager i bakgrunnen nå", lambda: p.now(x), False) if isinstance(x, Work) else \
         ("n", "kjør auto nå", lambda: p.now(x), f"start autopilot-agent {agent_name(x)} nå?")
     return [("z", "slå på autopilot igjen" if muted else "demp autopilot for raden", lambda: p.mute(x), False), now]
+
+
+def queue_option(p, x, agents_):
+    """The row menu's k: into the work queue, or out of it."""
+    if not p or not p.lock or not queueable(x):
+        return []
+    e = p.work.read().get(x.key)
+    out = e and not e.get("started")
+    return [("k", "ta ut av arbeidskøen" if out else "legg i arbeidskøen (starter selv, bare om den kan gjøres alene)",
+             lambda: p.enqueue(x, agents_ or {}), False)]
 
 
 def jobs_menu():
@@ -2684,6 +2850,7 @@ def menu(x, pilot=None, agents_=None):
         ("s", f"endre status ({x.state})", lambda: status_menu(x), "sub"),
         ("i", "flytt sprint (nåværende / neste / forrige)", lambda: sprint_menu(x), "sub"),
         ("g", f"start agent ({(x.next or x).skill})", lambda: launch(x.next or x), False),
+        *queue_option(pilot, x, agents_),
         *code_option(x),
         *pilot_options(pilot, x),
         ("o", "åpne i nettleser", lambda: subprocess.run(["open", x.url]) and "", False)])
@@ -3363,7 +3530,7 @@ def child_row(snap, t, last, pad, quiet=False):
              (f"{t.status:<8} ", q(STATUS.get(t.status, "dim"))), (bare(t.title), "flex-dim" if quiet else "flex")]
     if t.it.hitl:
         parts += [("  ", None), (" HITL ", "b-bad")]
-    return parts + pr_chip(t) + tree_chip(t) + agent_chip(snap, t)
+    return parts + pr_chip(t) + tree_chip(t) + agent_chip(snap, t) + auto_chip(snap, t)
 
 
 def iteration_row(snap, g, folded):
@@ -4638,7 +4805,7 @@ GUIDE = """\
                          r re-review når forfatteren har pushet etter at jeg postet (🔁) ·
                          z demp/slå på autopilot · n kjør auto nå · o åpne
               work item  t triage (Issue/Bug: `wi triage` her i terminalen, y skriver til ADO) ·
-                         s endre status (1–9) · i sprint: nåværende/neste/forrige (lages om den mangler) · g agent · v VS Code ·
+                         k arbeidskø inn/ut · s endre status (1–9) · i sprint: nåværende/neste/forrige (lages om den mangler) · g agent · v VS Code ·
                          z demp/slå på auto-triage · n triager nå (utriagerte) · o åpne
               fjernet    (under «fjernet fra meg») t ta tilbake · o åpne
               min PR     f fix-agent · u auto-complete · b bygg på nytt (utløpt) · c complete · x abandon ·
@@ -4704,6 +4871,16 @@ GUIDE = """\
                     bakgrunnen, maks 2 om gangen, én gang per item. Bare et forslag i ~/.cache/wi/triage —
                     skriver ingenting i ADO. Linja: 🔍 … triagerer, så 🚀 agent-klar · 👤 for meg · ❓ trenger info · 🧭 bør bli kart;
                     enter → t viser forslaget og y skriver det. Holder ikke agentplass, ingen {backlog} t-grense.
+  Arbeidskø (enter → k på et work item eller en ticket; k igjen tar den ut):
+    Først leser Claude saken (`wi solo <id>`): kan en agent gjøre alt i ett repo og bevise det med bygg og tester,
+                    uten valg, prod, portal eller deploy? «✋ ikke alene: …» starter aldri. HITL, avgjørelser, kart
+                    og hele specer kan ikke køes. Ja → fleet-wi-<id>-go: /solo-ticket i worktree fleet-<id> i repoet
+                    sjekken valgte → draft-PR, eller «✋ Kan ikke gjøres alene» med hva den trenger. Svar i økta, så
+                    fortsetter den.
+                    Starter etter fix og review, maks {qpar} om gangen, i den rekkefølgen du la dem inn. Pause når {qpause} av
+                    PR-ene dine venter på deg (klare, eller draft fra køen).
+                    fleet/guard.py stopper force-push, push til main, complete/approve, pipelines og skriving i Azure.
+                    Det stopper uhell, det er ingen sandkasse.
   Ikke: rødt bygg på draft (konflikt fikses) · PRer der jeg har en egen agent jeg har brukt etter hendelsen · hendelser eldre enn
   {backlog} t (helg teller ikke; review regnes fra da fleet først så meg som reviewer) · utenfor {hours} {days} — da i kø til arbeidstid starter.
   Maks {par} fleet-agenter kjører samtidig (mine teller med); resten «⏳ i kø», fix før review.
@@ -4764,7 +4941,7 @@ def pilot_help():
     c = config()[0]["autopilot"]
     return dict(tries=c["max_fix_attempts"], backlog=c["backlog_hours"], hours=c["hours"],
                 days=c["weekdays"], par=c["max_parallel"], blocked=c["blocked_minutes"],
-                stuck=c["stuck_minutes"], group=c["group_minutes"])
+                stuck=c["stuck_minutes"], group=c["group_minutes"], qpar=c["queue_parallel"], qpause=c["queue_pause_at"])
 
 
 # ── cli ─────────────────────────────────────────────────────────────────────
