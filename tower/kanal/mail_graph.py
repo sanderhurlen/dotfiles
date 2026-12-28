@@ -51,6 +51,17 @@ class MailGraph:
             ut[m["id"]] = Kladd(m["id"], m.get("webLink") or "", tekst)
         return ut
 
+    def svar_alle_kladd(self, melding_id: str, kommentar: str) -> dict:
+        """Kladd som svarer alle. Exchange kan merke originalen lest av det, så en ulest settes tilbake."""
+        ulest = self.graph.kall("GET", f"/me/messages/{melding_id}?$select=isRead").get("isRead") is False
+        kladd = self.graph.kall("POST", f"/me/messages/{melding_id}/createReplyAll", {"comment": kommentar})
+        if ulest:
+            try:
+                self.graph.kall("PATCH", f"/me/messages/{melding_id}", {"isRead": False})
+            except GraphFeil:
+                pass  # kladden finnes: feiler vi her, lages den en gang til
+        return kladd
+
     def slett(self, kladd_id: str) -> None:
         try:
             self.graph.kall("DELETE", f"/me/messages/{kladd_id}")

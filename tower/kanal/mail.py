@@ -117,8 +117,7 @@ class MailKanal:
         if tråd_id not in self._filer:
             raise KeyError(f"ukjent Tråd: {tråd_id}")
         # Svar-alle på siste Melding. `comment` tolkes som HTML, så linjeskift må bli <br>.
-        m = self.graph.graph.kall("POST", f"/me/messages/{self._siste[tråd_id]['id']}/createReplyAll",
-                                  {"comment": html.escape(tekst).replace("\n", "<br>")})
+        m = self.graph.svar_alle_kladd(self._siste[tråd_id]["id"], html.escape(tekst).replace("\n", "<br>"))
         return Kladd(m["id"], m.get("webLink") or "", kladdtekst(tekst))
 
     async def slett_kladd(self, kladd_id: str) -> None:

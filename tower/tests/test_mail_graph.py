@@ -34,11 +34,20 @@ class FalskGraph:
         self.kall_logg.append((method, path, body))
         if path.startswith("/me/mailFolders/"):
             return {"id": MAPPER[path.split("/")[3].split("?")[0]]}
+        if method == "GET" and path.endswith("?$select=isRead"):
+            return {"isRead": self._melding(path).get("isRead", False)}
+        if method == "PATCH":
+            self._melding(path).update(body)
         if path.endswith("/createReplyAll"):
+            self._melding(path)["isRead"] = True  # som Exchange kan gjøre
             return {"id": "kladd", "isDraft": True, "webLink": "https://outlook.office365.com/owa/?ItemID=kladd"}
         if method == "DELETE" and path.endswith("/borte"):
             raise GraphFeil("Graph 404: The specified object was not found in the store.")
         return {}
+
+    def _melding(self, path):
+        id = path.split("/")[3].split("?")[0]
+        return next(m for m in self.meldinger if m["id"] == id)
 
     def alle(self, path, headers=None):
         if path.startswith("/me/mailFolders/drafts/messages"):
@@ -85,12 +94,38 @@ async def test_kladd_lages_hentes_og_slettes_aldri_sendt(tmp_path):
 
     k = await kanal.lag_kladd(tråd.id, "Hei <Ola>\nDet passer.\n")
     assert k == Kladd("kladd", "https://outlook.office365.com/owa/?ItemID=kladd", "Hei <Ola>\nDet passer.")
-    assert graph.kall_logg[-1] == ("POST", "/me/messages/a1/createReplyAll",
-                                   {"comment": "Hei &lt;Ola&gt;<br>Det passer.<br>"})
+    assert ("POST", "/me/messages/a1/createReplyAll",
+            {"comment": "Hei &lt;Ola&gt;<br>Det passer.<br>"}) in graph.kall_logg
     await kanal.slett_kladd("k1")
     await kanal.slett_kladd("borte")  # slettet allerede er ok
     assert graph.kall_logg[-2][:2] == ("DELETE", "/me/messages/k1")
     assert not any("/send" in p or p.endswith("/replyAll") for _, p, _ in graph.kall_logg)
+
+
+@pytest.mark.parametrize("lest", [False, True])
+async def test_kladd_endrer_ikke_om_meldingen_er_lest(tmp_path, lest):
+    graph = FalskGraph([melding("a1", "A", "INN", isRead=lest)])
+    (tmp_path / "mail").mkdir()
+    kanal = MailKanal(GraphFil(tmp_path / "mail"), MEG, MailGraph(graph, tmp_path / "mail"))
+    [tråd] = await kanal.hent()
+    await kanal.lag_kladd(tråd.id, "Hei")
+    assert graph.meldinger[0]["isRead"] is lest
+
+
+async def test_kladden_beholdes_når_ulest_ikke_kan_settes_tilbake(tmp_path):
+    graph = FalskGraph([melding("a1", "A", "INN")])
+    (tmp_path / "mail").mkdir()
+    kanal = MailKanal(GraphFil(tmp_path / "mail"), MEG, MailGraph(graph, tmp_path / "mail"))
+    [tråd] = await kanal.hent()
+    kall = graph.kall
+
+    def feiler(method, path, body=None, headers=None):
+        if method == "PATCH":
+            raise GraphFeil("Graph 503: nede")
+        return kall(method, path, body, headers)
+
+    graph.kall = feiler
+    assert (await kanal.lag_kladd(tråd.id, "Hei")).id == "kladd"
 
 
 def test_graph_nekter_å_sende(tmp_path):
