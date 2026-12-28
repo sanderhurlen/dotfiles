@@ -16,6 +16,7 @@
 #   wr complete 6943         complete now if policies pass, else set auto-complete
 #   wr abandon 6943          abandon
 #   wr open 6943             open in browser
+#   wr title 6943 [--json]   just the title (--json: with url, status, repo)
 #   wr draft 6943            a review agent's draft (comments + vote); --format for the agent
 #   wr post 6943             post the draft: a thread per comment, inline at file:line, then my vote
 #   wr threads 6943 [-m]     the PR's threads: status, file:line, every comment (-m mine only)
@@ -246,7 +247,7 @@ def draft_pr(repo_name, branch, target=None):
         raise RuntimeError(f"{branch} har ingen commits som ikke er i {target}")
     title = commits[-1]
     desc = "\n".join(f"- {c}" for c in reversed(commits)) if len(commits) > 1 else ""
-    ids = re.findall(r"AB#(\d+)", " ".join(commits)) + re.findall(r"(?:^|[/_-])(\d{3,6})(?=[-_/]|$)", branch)
+    ids = re.findall(r"AB#(\d+)", " ".join(commits)) + re.findall(r"(?:^|(?<!\bpr)[/_-])(\d{3,6})(?=[-_/]|$)", branch)
     body = {"sourceRefName": f"refs/heads/{branch}", "targetRefName": f"refs/heads/{target}",
             "title": title[:400], "description": desc[:4000],
             "workItemRefs": [{"id": i} for i in dict.fromkeys(ids)]}
@@ -811,6 +812,13 @@ def cmd_open(a):
     subprocess.run(["open", guard(find, a.id).url])
 
 
+def cmd_title(a):
+    """The title; --json: also its url, status and repo (claude/mods/wi-lenke)."""
+    pr = guard(find, a.id)
+    print(json.dumps({"id": pr.id, "title": pr.title, "url": pr.url, "status": pr.raw.get("status", ""),
+                      "repo": pr.repo}, ensure_ascii=False) if a.json else pr.title)
+
+
 def cmd_draft(a):
     if a.path:
         return print(draft_path(a.id))
@@ -860,6 +868,7 @@ GUIDE = """\
   wr complete <id>          fullfør nå hvis ingenting blokkerer, ellers slå på auto-complete
   wr abandon <id>           forlat PR-en
   wr open <id>              åpne i nettleser
+  wr title <id> [--json]    bare tittelen; --json: også lenke, status og repo
   wr draft <id>             review-utkastet en agent har skrevet: vurdering, stemme, kommentarer,
                               spørsmål til meg · --path hvor fila ligger · --format formatet
   wr post <id>              post utkastet: én tråd per kommentar (inline på file:line), så stemmen
@@ -962,6 +971,11 @@ def main():
         s = sub.add_parser(name, help=h)
         s.add_argument("id", type=int)
         s.set_defaults(fn=fn)
+
+    s = sub.add_parser("title", help="print a PR's title")
+    s.add_argument("id", type=int)
+    s.add_argument("--json", action="store_true", help="with url, status and repo, for the mod")
+    s.set_defaults(fn=cmd_title)
 
     s = sub.add_parser("draft", help="a review agent's draft: comments and vote, not yet posted")
     s.add_argument("id", type=int)

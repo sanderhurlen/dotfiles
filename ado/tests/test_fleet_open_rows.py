@@ -43,6 +43,9 @@ def test_orphan_is_marked_by_its_id(fleet):
     ("bff", "feat/9006-kort", {"fleet-wi-9006", "fleet-pr-70"}),
     ("bff", "release/2026-1200", set()),
     ("fleet-pr-6966-review", "feat/9006-kort", {"fleet-pr-6966"}),
+    ("pr-8620-ready", "tmp/pr-8620-ready", {"fleet-pr-8620"}),
+    ("pr6489-review", "feat/9006-kort", {"fleet-pr-6489"}),
+    ("bff", "tmp/pr-8620-ready", {"fleet-pr-8620"}),
 ])
 def test_other_sessions_go_by_their_checkout(fleet, tmp_path, folder, branch, keys):
     d = tmp_path / folder
@@ -54,6 +57,14 @@ def test_other_sessions_go_by_their_checkout(fleet, tmp_path, folder, branch, ke
     mine = [NS(key="fleet-pr-70", source="feat/9006-kort", repo="bff"),
             NS(key="fleet-pr-71", source="feat/9006-kort", repo="core")]
     assert fleet.links([{"name": "min økt", "pid": 1, "cwd": str(d)}], mine) == {"min økt": keys}
+
+
+@pytest.mark.parametrize("name, ids", [
+    ("fleet-9006", ["9006"]), ("t9006", ["9006"]), ("feat/9006-x", ["9006"]), ("fleet-wi-9761-9763-go", ["9761", "9763"]),
+    ("repr-9006", ["9006"]), ("pr-8620-ready", []), ("tmp/pr-8620-ready", []), ("pr6489-review", []),
+])
+def test_a_prs_number_is_no_work_item(fleet, name, ids):
+    assert fleet.TREE_ID.findall(name) == ids
 
 
 def test_folds_that_hide_an_open_sessions_row(fleet):

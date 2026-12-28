@@ -149,6 +149,7 @@ _bins_wr() {
     'complete:complete (or auto-complete) a PR'
     'abandon:abandon a PR'
     'open:open PR in browser'
+    'title:print a PR'\''s title'
     'draft:a review agent'\''s draft\: comments and vote, not yet posted'
     'threads:a PR'\''s discussion threads with status and replies'
     'post:post the draft'\''s comments and vote'
@@ -166,10 +167,11 @@ _bins_wr() {
     (complete) _arguments '1:id:_bins_prs' ;;
     (abandon) _arguments '1:id:_bins_prs' ;;
     (open) _arguments '1:id:_bins_prs' ;;
+    (title) _arguments '1:id:_bins_prs' '--json[with url, status and repo, for the mod]' ;;
     (draft) _arguments '1:id:_bins_prs' '--path[print where the draft lives]' '--format[the draft'\''s format, for the agent writing it]' '--line[{line, posted, vote, comments, threads, …} as JSON for the mod, null without a draft]' '--json[the draft as it is, null without one]' '--vote[set the vote]:vote:(approve suggestions wait reject none)' '--skip[flip whether comment N is posted]:N: ' '--skip-reply[flip whether the answer in thread T is posted]:T: ' '--resolve[flip whether thread T is set fixed]:T: ' ;;
     (threads) _arguments '1:id:_bins_prs' '(-m --mine)'{-m,--mine}'[only threads I started]' '--json[as JSON, for the mod]' ;;
     (post) _arguments '1:id:_bins_prs' '(-n --dry-run)'{-n,--dry-run}'[]' '--again[post even if it was posted before]' ;;
-    (help) _arguments '1::topic:(live ls branches new complete abandon open draft threads post help)' ;;
+    (help) _arguments '1::topic:(live ls branches new complete abandon open title draft threads post help)' ;;
   esac
 }
 

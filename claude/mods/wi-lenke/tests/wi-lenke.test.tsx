@@ -46,6 +46,10 @@ function checkout(on: Parameters<TestBody>[1], top: string, branch: string): Wor
       await w.held
       return ITEMS[arg ?? ''] ? out(JSON.stringify(ITEMS[arg ?? ''])) : out('', 1)
     }
+    if (cmd === 'wr' && sub === 'title') {
+      w.lookups.push(`!${arg}`)
+      return out(JSON.stringify({ id: Number(arg), title: 'feat: postgres', status: 'active', repo: 'innsikt', url: `https://ado/pr/${arg}` }))
+    }
     if (cmd === 'wi' && sub === 'mine') return out(JSON.stringify(MINE))
     if (cmd === 'open') { w.opened.push(sub ?? ''); return out('') }
     return out('', 1)
@@ -82,6 +86,26 @@ test('ADO is asked again only after a command that may change it, or STALE', asy
   await $.turn.complete(TURN)
   expect(w.lookups).toEqual(['9006', '9006', '9006'])
 })
+
+for (const [top, branch] of [
+  ['/r/x/.claude/worktrees/pr-8620-ready', 'tmp/pr-8620-ready'],
+  ['/r/x/.claude/worktrees/fleet-pr-8620-fix', 'feat/9006-adresse'],
+  ['/r/x/.claude/worktrees/pr8620-review', 'feat/9006-adresse'],
+  ['/r/x', 'tmp/pr-8620-ready'],
+] as const) {
+  test(`a PR's checkout shows the PR, not the work item with its number: ${top} on ${branch}`, async ($, on) => {
+    const w = checkout(on, top, branch)
+    await $.session.start({ cwd: top, surface: 'terminal', isInteractive: true })
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    expect((await ui.find({ type: 'Text', text: /8620/ }))?.text).toContain('!8620 feat: postgres')
+    await ui.press({ key: 'open' })
+    await ui.unmount()
+    await $.turn.complete(TURN)
+    expect(w.lookups).toEqual(['!8620'])
+    expect(w.opened).toEqual(['https://ado/pr/8620'])
+    expect((await $.prompt.submit({ ...SUBMIT, text: 'hei' })).context?.join('\n')).toContain('PR !8620 i innsikt: feat: postgres')
+  })
+}
 
 test('a release branch is no item', async ($, on) => {
   checkout(on, '/r/core', 'release/2024.1')

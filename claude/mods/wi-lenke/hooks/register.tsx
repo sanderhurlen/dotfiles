@@ -2,8 +2,10 @@
 //   🎫 #<id> <title>  ← #<parent> <title>      [!<pr>] [↑#<parent>] [åpne]
 // o opens the item, u its parent, p its PR (the newest). The model gets the same beside the next
 // prompt whenever it changes. The id comes from the checkout the way fleet reads it (worktree folder
-// or branch: fleet-<id>, t<id>, feat/<id>-…, Claude's worktree-fleet-<id>); not in a PR's worktree
-// (fleet-pr-<id>-…, that's pr-utkast's) nor a release branch. `/wi <id>` picks one by hand, `/wi`
+// or branch: fleet-<id>, t<id>, feat/<id>-…, Claude's worktree-fleet-<id>); not on a release branch.
+// In a PR's worktree (fleet-pr-<id>-…, pr-<id>-…) the number is the PR's, so the row is the PR's:
+//   🔀 !<pr> <title>  <repo>      [åpne]
+// from `wr title <id> --json`. `/wi <id>` picks one by hand, `/wi`
 // alone opens a picker over my open items. Everything about an item is `wi title <id> --json`'s;
 // it is looked up again when the id changes, after a command that may have changed it (git push,
 // az repos pr, wi), and at the latest every STALE ms.
@@ -11,10 +13,11 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Choice, Item, Link, LinkedPr } from '../types'
+import type { Choice, Item, Link, LinkedPr, PrHere } from '../types'
 
 // the tag declines what earlier versions stored (no fetchedAt)
 const item = atom({ plugin: 'wi-lenke', key: 'item' } as const, null, { shape: 'item-3' })
+const prHere = atom({ plugin: 'wi-lenke', key: 'pr' } as const, null, { shape: 'pr-1' })
 const isStale = atom({ plugin: 'wi-lenke', key: 'isStale' } as const, false)
 const loading = atom({ plugin: 'wi-lenke', key: 'loading' } as const, '') // «henter #9006 …», only for what I asked for
 const told = atom({ plugin: 'wi-lenke', key: 'told' } as const, '')
@@ -22,8 +25,9 @@ const choices = atom({ plugin: 'wi-lenke', key: 'choices' } as const, null, { sh
 const here = atom({ plugin: 'wi-lenke', key: 'here' } as const, null)
 
 const STALE = 5 * 60_000
-// as bin/fleet's TREE_ID and PR_TREE; a release branch's numbers are a version
-const TREE_ID = /(?:^t?|[-_/+])(\d{3,6})(?=$|[-_/+.])/
+// as bin/fleet's TREE_ID, PR_ID and PR_TREE; a release branch's numbers are a version
+const TREE_ID = /(?:^t?|(?<!\bpr)[-_/+])(\d{3,6})(?=$|[-_/+.])/
+const PR_ID = /(?:^|[-_/+])(?:pr[-_]?|fleet-review)(\d{3,6})(?=$|[-_/+.])/
 const PR_TREE = /fleet-(?:pr-\d+-[a-z][a-z-]*|review\d+|pr\d+)$/
 const RELEASE = /^(release|hotfix|v\d)/
 // commands that may link a PR or change the item
@@ -38,17 +42,23 @@ async function run($: EngineInterface, argv: string[]) {
   return exitCode === 0 ? stdout.trim() : ''
 }
 
-// the id in the checkout's folder name, else its branch; none in a PR's worktree
-async function fromCheckout($: EngineInterface): Promise<{ id: number | null; isPrTree: boolean }> {
+// the item's or the PR's id in the checkout's folder name, else its branch
+async function fromCheckout($: EngineInterface): Promise<{ id: number | null; pr: number | null; isPrTree: boolean }> {
   const top = (await run($, ['git', 'rev-parse', '--show-toplevel'])) || (await $.session.cwd())
   const dir = top.split('/').pop() ?? ''
-  if (PR_TREE.test(dir)) {
-    return { id: null, isPrTree: true }
+  const isPrTree = PR_TREE.test(dir)
+  const dirPr = PR_ID.exec(dir)
+  if (dirPr || isPrTree) {
+    return { id: null, pr: dirPr ? Number(dirPr[1]) : null, isPrTree }
   }
   const branch = await run($, ['git', 'branch', '--show-current'])
+  const branchPr = TREE_ID.test(dir) ? null : PR_ID.exec(branch)
+  if (branchPr) {
+    return { id: null, pr: Number(branchPr[1]), isPrTree }
+  }
   const found = TREE_ID.exec(dir) ?? (RELEASE.test(branch) ? null : TREE_ID.exec(branch))
 
-  return { id: found ? Number(found[1]) : null, isPrTree: false }
+  return { id: found ? Number(found[1]) : null, pr: null, isPrTree }
 }
 
 async function lookUp($: EngineInterface, id: number): Promise<Found | null> {
@@ -85,10 +95,41 @@ async function show($: EngineInterface, id: number | null, isPinned: boolean, is
   )
 }
 
+// set the checkout's PR, looked up as seldom as the item
+async function showPr($: EngineInterface, id: number | null, isPrTree: boolean, isForced: boolean) {
+  const now = await read($, prHere)
+  if (id === null) {
+    await update($, prHere, () => null)
+    return
+  }
+  const clock = await $.clock.now()
+  const isSame = now?.id === id
+  if (isSame && !isForced && now.isPrTree === isPrTree && clock - now.fetchedAt < STALE) {
+    return
+  }
+  let found: LinkedPr | null = null
+  try {
+    found = JSON.parse(await run($, ['wr', 'title', String(id), '--json'])) as LinkedPr
+  } catch {
+    // ADO didn't answer: keep what we had, try again next time
+  }
+  await update($, prHere, () =>
+    found
+      ? { ...found, isPrTree, fetchedAt: clock }
+      : isSame
+        ? { ...now, isPrTree, fetchedAt: 0 }
+        : { id, title: '', url: '', status: '', repo: '', isPrTree, fetchedAt: 0 },
+  )
+}
+
 async function refresh($: EngineInterface, isForced = false) {
   const now = await read($, item)
   const at = await fromCheckout($)
   await update($, here, () => at.id)
+  await showPr($, at.pr, at.isPrTree, isForced || (await read($, isStale)))
+  if (at.pr !== null && !now?.isPinned) {
+    await update($, isStale, () => false) // no item to look up, which else clears it
+  }
   await show($, now?.isPinned ? now.id : at.id, now?.isPinned ?? false, at.isPrTree, isForced)
 }
 
@@ -111,6 +152,10 @@ function brief(now: Item) {
   lines.push('`wi show <id>` gir hele itemet.')
 
   return lines.join('\n')
+}
+
+function briefPr(pr: PrHere) {
+  return `Denne økta jobber på PR !${pr.id}${pr.repo ? ` i ${pr.repo}` : ''}: ${pr.title || '(ukjent tittel)'}${pr.url ? ` — ${pr.url}` : ''}. Tallet er PR-ens, ikke et work item.`
 }
 
 // text in the band while fn runs, gone when it's over, also when it fails
@@ -187,7 +232,8 @@ export const register: Register = on => {
   on('prompt.submit', async ($, e, next) => {
     await update($, choices, () => null) // typing on past the picker closes it
     const now = await read($, item)
-    const text = now ? brief(now) : ''
+    const pr = await read($, prHere)
+    const text = now ? brief(now) : pr ? briefPr(pr) : ''
     if (!text || text === (await read($, told))) {
       return next(e)
     }
@@ -227,7 +273,29 @@ export const register: Register = on => {
     }
     const now = await read($, item)
     if (now === null) {
-      return next(e)
+      const own = await read($, prHere)
+      if (own === null) {
+        return next(e)
+      }
+
+      return (
+        <Box gap={1}>
+          <Box flexShrink={1} flexGrow={1}>
+            <Text wrap="truncate-end">
+              🔀 <Text color="cyan">!{own.id}</Text> {own.title || <Text dimColor>(fant ikke tittelen)</Text>}
+              {own.repo ? <Text dimColor>  {own.repo}</Text> : null}
+            </Text>
+          </Box>
+          {own.url ? (
+            <Box flexShrink={0}>
+              {/* in fleet's worktrees o is pr-utkast's */}
+              <Button key="open" hotkey={own.isPrTree ? undefined : 'o'} onPress={() => open($, own.url)}>
+                <Text dimColor>åpne</Text>
+              </Button>
+            </Box>
+          ) : null}
+        </Box>
+      )
     }
     const pr = now.prs[0]
 

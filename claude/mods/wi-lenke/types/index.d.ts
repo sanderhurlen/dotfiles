@@ -7,12 +7,17 @@ export type Item = Link & {
   prs: LinkedPr[]
   fetchedAt: number // ms; 0 when ADO didn't answer
 }
+export type PrHere = LinkedPr & {
+  isPrTree: boolean // fleet's worktree: pr-utkast's keys are there, so o stays free
+  fetchedAt: number // ms; 0 when ADO didn't answer
+}
 export type Choice = { id: number; title: string; type: string; state: string }
 
 declare module 'claude-code' {
   interface PluginState {
     'wi-lenke': {
       item: Shaped<Item | null>
+      pr: Shaped<PrHere | null> // the PR whose worktree this is; shown when no item is picked by hand
       isStale: boolean // a command in the session may have changed the item or its PRs
       loading: string // what I asked for and is being fetched, '' when nothing is
       told: string // the brief the model last got beside a prompt

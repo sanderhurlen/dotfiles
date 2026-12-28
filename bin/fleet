@@ -836,8 +836,8 @@ def sids(raw):
 
 
 def checkout_keys(cwd, mine_):
-    """Row keys of what a checkout is for: the PR of a fleet PR worktree, else the work item in the folder's or
-    branch's name (as the wi-lenke mod reads it) and my PR (Mine) from that branch."""
+    """Row keys of what a checkout is for: the PR of a PR's worktree (fleet's, or pr-<id>-…), else the work item in
+    the folder's or branch's name (as the wi-lenke mod reads it) and my PR (Mine) from that branch."""
     r = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"],
                        capture_output=True, text=True) if os.path.isdir(cwd) else None
     if not r or r.returncode:
@@ -846,6 +846,8 @@ def checkout_keys(cwd, mine_):
     name = os.path.basename(top)
     if m := PR_TREE.search(name):
         return {f"fleet-pr-{next(g for g in m.groups() if g)}"}
+    if m := PR_ID.search(name) or (not TREE_ID.search(name) and PR_ID.search(branch)):
+        return {f"fleet-pr-{m.group(1)}"}
     ids = TREE_ID.findall(name) or ([] if re.match(r"release|hotfix|v\d", branch) else TREE_ID.findall(branch))
     clone = os.path.basename(top.split("/.claude/worktrees/")[0]).lower()
     return {f"fleet-wi-{i}" for i in ids[:1]} \
@@ -1164,7 +1166,9 @@ def end_line(o):
 
 # fleet-pr-<id>-<role>; before roles fleet-review<id> (autopilot's review) and fleet-pr<id> (fix)
 PR_TREE = re.compile(r"fleet-(?:pr-(\d+)-[a-z][a-z-]*|review(\d+)|pr(\d+))$")
-TREE_ID = re.compile(r"(?:^t?|[-_/+])(\d{3,6})(?=$|[-_/+.])")  # fleet-9006, t9006, feat/9006-x
+TREE_ID = re.compile(r"(?:^t?|(?<!\bpr)[-_/+])(\d{3,6})(?=$|[-_/+.])")  # fleet-9006, t9006, feat/9006-x; not pr-8620
+# a PR's id in any folder or branch, also those fleet didn't make (and so doesn't clean up): pr-8620-ready, pr6489-review
+PR_ID = re.compile(r"(?:^|[-_/+])(?:pr[-_]?|fleet-review)(\d{3,6})(?=$|[-_/+.])")
 SKIP_DIRS = {".git", ".claude", "node_modules", "bin", "obj", "dist", "build", ".next", ".turbo", ".venv"}
 
 
