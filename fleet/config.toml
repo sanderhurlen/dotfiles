@@ -31,3 +31,14 @@ node = "26"
 pnpm = "11"
 dotnet = "10"
 python = "3.13"
+
+[doctor.apps]  # repo = the prod services it deploys, "<App Insights>/<cloud_RoleName>", * allowed; an empty role is the browser
+visense-bff = ["appinsight-visense-prod/appsvc-visense-bff-prod"]
+visense-core = ["appinsight-visense-prod/appsvc-app-core-prod"]
+visense-sensor = ["appinsight-visense-prod/appsvc-app-sensorreadings-prod"]
+visense-sensordata-handler = ["appinsight-visense-prod/visense-sensordata-func-prod"]
+visense-frontend-restoration = ["appinsight-visense-prod/"]
+backoffice-invisense = ["appinsight-invisense-prod/*"]
+vis-innsikt = ["vis-innsikt-app/*"]
+brick1890-core = ["appinsight-brick1890-prod/appsvc-brick1890-coreapi-prod", "appinsight-brick1890-prod/appsvc-brick1890-survey-prod",
+                  "appinsight-brick1890-prod/appsvc-brick1890-pdfgenerator-prod", "appinsight-brick1890-prod/functions-brick1890-prod"]

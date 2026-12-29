@@ -48,6 +48,9 @@ class Run:
         self.done = {e for e in RANK if e and (st := [s for _, x, s in own if x == e])
                      and any(s in ("succeeded", "succeededWithIssues") for s in st)
                      and all(s in ("succeeded", "succeededWithIssues", "skipped") for s in st)}
+        ends = [ts(r["finishTime"]) for r in stages if env(r["name"]) == "prod" and r.get("finishTime")
+                and r.get("result") in ("succeeded", "succeededWithIssues")]
+        self.prod_at = max(ends, default=self.at) if "prod" in self.done else None  # when it was in prod
         self.failed = [n for n, _, s in self.stages if s in BAD]
         self.active = [n for n, _, s in self.stages if s == "inProgress"]
         self.waiting, self.since = [], None  # stages waiting for approval, and since when
@@ -126,6 +129,7 @@ class Solar:
     def __init__(self, rest, org, me):
         self.rest, self.org, self.me = rest, org, me
         self.timelines, self.has = {}, {}
+        self.shipped, self.found = [], []  # [(Shipped, the run that took it to prod)]: of the last read, and of the one at work
 
     def timeline(self, project, raw):
         key = (raw["id"], raw.get("finishTime"))  # a stage run again gives a finished run a new end
@@ -172,8 +176,11 @@ class Solar:
         found = {}
         for p in prs:
             on = [r for r in runs if ts(r.raw["queueTime"]) >= p.merged - datetime.timedelta(minutes=5)]
-            if any("prod" in r.done and self.contains(project, repo_id, p.commit, r) for r in on):
-                continue  # out, as most are: no need to ask about the other runs
+            # oldest first: the run that took it out, most often its own
+            out = next((r for r in reversed(on) if "prod" in r.done and self.contains(project, repo_id, p.commit, r)), None)
+            if out:
+                self.found.append((p, out))
+                continue  # as most are: no need to ask about the other runs
             has = list(pool.map(lambda r: self.contains(project, repo_id, p.commit, r), on))
             c = carrier([r for r, h in zip(on, has) if h])
             if c:
@@ -188,7 +195,7 @@ class Solar:
         q = urllib.parse.urlencode({"searchCriteria.creatorId": self.me, "searchCriteria.status": "completed",
                                     "searchCriteria.queryTimeRangeType": "closed",
                                     "searchCriteria.minTime": since.strftime("%Y-%m-%dT%H:%M:%SZ"), "$top": 200})
-        lanes = {}
+        lanes, self.found = {}, []
         for raw in self.rest(f"git/pullrequests?{q}")["value"]:
             p = Shipped(raw, self.org)
             if p.commit and p.merged >= since:
@@ -201,6 +208,7 @@ class Solar:
                     out += job.result()
                 except (RuntimeError, OSError, KeyError, ValueError) as e:
                     errors.append(f"{ps[0].repo}: {e}")
+        self.shipped = self.found
         for b in out:
             b.prs.sort(key=lambda p: -p.id)
         order = ("failed", "waiting", "running", "none", "stopped")

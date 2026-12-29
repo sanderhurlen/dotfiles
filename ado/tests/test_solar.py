@@ -162,3 +162,12 @@ def test_approving_takes_one_stage_and_always_asks(monkeypatch):
     answer[0] = "rejected"
     with pytest.raises(RuntimeError):
         opts[0][2]()
+
+
+def test_what_is_out_is_remembered_with_the_run_that_took_it():
+    f = Fake()
+    f.merge(1, 0), f.run(11, 1, 1, **OK, prod="succeeded")
+    f.merge(2, 10), f.run(12, 2, 11, **OK, prod="succeeded")
+    s = solar.Solar(f.rest, "https://x", "me")
+    s.read(), s.read()
+    assert [(p.id, r.id) for p, r in s.shipped] == [(1, 11), (2, 12)] and all(r.prod_at for _, r in s.shipped)
