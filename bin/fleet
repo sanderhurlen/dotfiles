@@ -42,6 +42,7 @@
 # Three tabs (1/2/3, or tab for the next) and four only 4–7 open: «fleet», the list; «tower», what waits for me — mail and Teams; «solar», my merged
 # PRs that aren't in prod yet, by repo (ado/solar.py), approved from there; «chores» (4), my launchd jobs, the audits
 # (`chores vuln|hygiene`), `wp upkeep`'s pipeline-warning proposals (nothing is created until I accept one) and how each repo stands; «standup» (5), what is mine since the last workday (`standup meg`); «ops» (6), the Operations meeting and its tiltak (bin/ops). Mail and Teams text is never written to screen.txt/state.json, only counts.
+# When a commit has changed the code it runs, «NY VERSJON» glows at the top right: U or a click restarts fleet in place.
 # TUI: ? what fleet does · 1–7 fleet/tower/solar/chores/standup/ops/doctor · ↑↓/jk move · enter (or m) actions for the row, starting its agent on top · →/← unfold/fold a map, spec or iteration · o open · a all PRs · ←/→ in the PR list: reviewed PRs · A autopilot · J launchd jobs · r refresh · q quit
 
 import argparse
@@ -51,6 +52,7 @@ import curses
 import datetime
 import fcntl
 import glob
+import hashlib
 import json
 import locale
 import math
@@ -92,6 +94,7 @@ TABS = ("fleet", "tower", "solar")  # in the order the tab key takes them
 ALL_TABS = TABS + ("chores", "standup", "ops", "doctor")  # by number; these are only reached by their own
 SKIP = "--dangerously-skip-permissions"  # every agent fleet starts, and every one dispatched from agent view
 WRITE = 15    # seconds between state file writes
+VERSION = 5   # seconds between looks for a new version of the code this runs
 RECEIPT = 5   # seconds the bottom line shows how what I did went, before the keys are back
 OUT = os.path.expanduser(os.environ.get("FLEET_OUT", "~/.cache/fleet"))
 RELEASED = os.path.join(OUT, "released.json")  # {id: unix time fleet unassigned me}
@@ -4494,10 +4497,60 @@ def keep_awake():
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+# ── new version ─────────────────────────────────────────────────────────────
+
+
+class Version:
+    """Whether the code fleet runs has a newer version: its files (the bins and modules it has loaded, and
+    tower's, which runs beside it) differ from when it started, and all are committed. One an agent is still
+    editing isn't a version."""
+    def __init__(self, root=os.path.dirname(os.path.dirname(os.path.realpath(__file__))), files=None):
+        self.root = root
+        loaded = [os.path.realpath(f) for m in list(sys.modules.values()) if (f := getattr(m, "__file__", None))]
+        self.files = sorted(set(files or [f for f in loaded + [os.path.realpath(__file__)] if f.startswith(root + os.sep)]
+                                + [f for f in glob.glob(os.path.join(root, "tower", "**", "*.py"), recursive=True)
+                                   if f"{os.sep}tests{os.sep}" not in f]))
+        self.was = self.digest()
+
+    def digest(self):
+        h = hashlib.sha256()
+        for f in self.files:
+            try:
+                with open(f, "rb") as x:
+                    h.update(hashlib.sha256(x.read()).digest())
+            except OSError:
+                h.update(b"gone")
+        return h.digest()
+
+    def newer(self):
+        if self.digest() == self.was:
+            return False
+        r = subprocess.run(["git", "--no-optional-locks", "-C", self.root, "status", "--porcelain", "-uno", "--", *self.files],
+                           capture_output=True, text=True, timeout=10)
+        return r.returncode == 0 and not r.stdout.strip()
+
+
+RESUME = "FLEET_RESUME"  # env: what the session had when it restarted into a new version, as JSON
+
+
+def restart(state):
+    """Becomes the new version, in the same terminal and with the same arguments. What q waits for, this does too."""
+    for t in threading.enumerate():
+        if t is not threading.current_thread() and not t.daemon:
+            t.join()
+    path = os.path.realpath(__file__)
+    os.execve(path, [path, *sys.argv[1:]], {**os.environ, RESUME: json.dumps(state)})
+
+
+WHEEL_UP, WHEEL_DOWN = 1 << 19, 1 << 27  # macOS' curses has no name for the second
+GLOW = (99, 99, 135, 171, 207, 213, 219, 225, 219, 213, 207, 171, 135, 99)  # the light that runs over the button
+
+
 # ── tui ─────────────────────────────────────────────────────────────────────
 
 
-def tui(scr, a, engine):
+def tui(scr, a, engine, resume):
+    """Returns None on q, or what restart() is to carry over to the new version."""
     curses.curs_set(0)
     curses.use_default_colors()
     rich = curses.COLORS >= 256
@@ -4562,6 +4615,28 @@ def tui(scr, a, engine):
             put(0, x + i, ch, w - 1 - x - i, ink(shine[min(len(shine) - 1, int(d))], True))
         return x + len(tab)
 
+    def button(t, x, w):
+        """«✦ NY VERSJON U» at the top right, light running over it; only the star and the key when it's narrow (x: where
+        the title ends). Returns the column it starts at."""
+        label = f" {'✦✧'[int(t * 1.5) % 2]} NY VERSJON  U "
+        if w - 1 - len(label) < x + 2:
+            label = label[:3] + "U "
+        at = max(0, w - 1 - len(label))
+        for i, ch in enumerate(label):
+            c = GLOW[int(i - t * 6) % len(GLOW)]
+            if rich and (16, c) not in pairs and len(pairs) + 1 < curses.COLOR_PAIRS:
+                curses.init_pair(len(pairs) + 1, 16, c)
+                pairs[16, c] = curses.color_pair(len(pairs) + 1)
+            put(0, at + i, ch, 1, pairs[16, c] | curses.A_BOLD if (16, c) in pairs else look("b-title"))
+        return at
+
+    def mouse(on):
+        """Clicks and the wheel, only while the button is there: otherwise the terminal selects text as usual. Only where
+        they come in a form curses reads whole (SGR); a half-read one would be taken for keys."""
+        if (curses.tigetstr("kmous") or b"") == b"\x1b[<":
+            curses.mouseinterval(0)
+            curses.mousemask(curses.BUTTON1_PRESSED | WHEEL_UP | WHEEL_DOWN if on else 0)
+
     snap = Snapshot()
     lock, wake = threading.Lock(), threading.Event()
     sel, top, msg, err, written, shown = 0, 0, "", False, 0.0, None
@@ -4570,7 +4645,7 @@ def tui(scr, a, engine):
     pop = None  # open menu: (title, options), see menu()
     edit = None  # prompt being typed: [label, text, launch(text), confirm question | False]
     loading = True
-    tab, saved = "fleet", {}  # one of TABS; the other tabs' (key, sel, top)
+    tab, saved = resume.get("tab", "fleet"), {}  # one of TABS; the other tabs' (key, sel, top)
     sun, sun_wake = ([], [], 0.0), threading.Event()  # solar: (batches, errors, when read)
     house, house_wake = (([], [], [], []), 0.0, ""), threading.Event()  # chores: (read_chores(), when, error)
     stand, stand_wake = ([], 0.0, "", {}, False), threading.Event()  # standup: (sections, when, error, summary, writing)
@@ -4581,8 +4656,13 @@ def tui(scr, a, engine):
     rewrite = threading.Event()  # w: write the summary now, though it isn't due
     inn, inn_at = innboks.Innboks(), 0.0  # tower's mail and Teams, read every second
     pilot = Pilot(on=not a.no_autopilot)
+    version = Version()
+    if resume:
+        pilot.on, pilot.until = resume["on"], resume["until"]
+        msg = "✨ fleet er oppdatert"
     if pilot.error:
         msg, err = pilot.error, True
+    newer, button_at = False, None  # a new version is committed; the button's first column while it shows
     said, said_at = "", 0.0  # the msg on the line and since when: a receipt goes after RECEIPT s, a failure at a key
     results = []  # how the slow actions went, for the line
     told = set()  # failures that came by themselves and have been shown
@@ -4700,6 +4780,17 @@ def tui(scr, a, engine):
             ward_wake.wait(DOCTOR)
             ward_wake.clear()
 
+    def lookout():
+        nonlocal newer
+        while True:
+            time.sleep(VERSION)
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                newer = version.newer()
+
+    def carry():
+        leave()
+        return {"tab": tab, "on": pilot.on, "until": pilot.until, "all": a.all, "reviewed": a.reviewed}
+
     def write_summary():
         rewrite.set()
         stand_wake.set()
@@ -4711,6 +4802,7 @@ def tui(scr, a, engine):
     threading.Thread(target=keeper, daemon=True).start()
     threading.Thread(target=sunrise, daemon=True).start()
     threading.Thread(target=rounds, daemon=True).start()
+    threading.Thread(target=lookout, daemon=True).start()
     on_screen = []  # titles(), read every second
     auto, wanted, cur = set(), set(), None  # see follow()
 
@@ -4846,9 +4938,14 @@ def tui(scr, a, engine):
             still = now  # animate; otherwise the title holds its last frame
         bx = brand(still, w, loading, fresh)
         head = f"  {s.autohead} " if s.autohead else ""  # fetching: the boat sails
-        put(0, bx, head, w - 1 - bx, curses.A_BOLD)
+        new_ = newer  # the same one for this frame
+        if new_ != (button_at is not None):
+            mouse(new_)
+        button_at = button(now, bx, w) if new_ else None
+        end_ = w - 1 if button_at is None else button_at - 1
+        put(0, bx, head, end_ - bx, curses.A_BOLD)
         if s.error:
-            put(0, bx + len(head), s.error, max(0, w - 1 - bx - len(head)), pal["red"])
+            put(0, bx + len(head), s.error, end_ - bx - len(head), pal["red"])
         at = next((y for y, (_, x) in enumerate(ls) if x is cur), 0)
         body = h - 3
         top = min(max(top, at - body + 1), at)
@@ -4932,6 +5029,16 @@ def tui(scr, a, engine):
                 edit[1] += c
             continue
         k = scr.getch()
+        if k == curses.KEY_MOUSE:
+            try:
+                _, mx, my, _, b = curses.getmouse()
+            except curses.error:
+                continue
+            if b & curses.BUTTON1_PRESSED and my == 0 and button_at is not None and mx >= button_at:
+                return carry()
+            if ask or pop or not b & (WHEEL_UP | WHEEL_DOWN):
+                continue
+            k = curses.KEY_UP if b & WHEEL_UP else curses.KEY_DOWN
         if k != -1:
             msg, err, said = "", False, ""
         if ask:
@@ -4978,6 +5085,8 @@ def tui(scr, a, engine):
         if k in (ord("q"), 27):
             leave()
             return
+        elif k == ord("U") and newer:
+            return carry()
         elif k in (curses.KEY_DOWN, ord("j")):
             sel += 1
         elif k in (curses.KEY_UP, ord("k")):
@@ -5119,18 +5228,27 @@ def tui(scr, a, engine):
 def cmd_live(a):
     if not (TTY and sys.stdin.isatty()):
         return cmd_ls(a)
-    if not a.no_split:
-        split_agents_pane()
-    keep_awake()
+    try:
+        resume = json.loads(os.environ.pop(RESUME, "{}"))
+    except ValueError:
+        resume = {}
+    if resume:  # same process as before: the pane and caffeinate are there already
+        a.all, a.reviewed = resume["all"], resume["reviewed"]
+    else:
+        if not a.no_split:
+            split_agents_pane()
+        keep_awake()
     locale.setlocale(locale.LC_ALL, "")
     os.environ.setdefault("ESCDELAY", "25")
-    engine = Engine()
+    engine, again = Engine(), None
     try:
-        curses.wrapper(tui, a, engine)
+        again = curses.wrapper(tui, a, engine, resume)
     except KeyboardInterrupt:
         pass
     finally:
         engine.stop()
+    if again:
+        restart(again)
 
 
 def cmd_ls(a):
@@ -5476,6 +5594,8 @@ GUIDE = """\
 {b}TASTER{r}  {d}(nederste linje; svaret på det jeg gjorde står der i 5 s, en feil til neste tast){r}
   ↑↓ / j k  flytt · enter valg for raden · o åpne i nettleser · a mine/alle PRer · ←/→ i PR-lista: PRer å reviewe/reviewa · r oppdater · q avslutt
   ?         denne teksten (q tilbake)
+  U         start fleet på nytt i den nye versjonen, når ✦ NY VERSJON lyser øverst til høyre (klikk virker også): koden
+            fleet kjører er endret i en commit. Fanen og autopilot av/på blir med over
   A         autopilot: a slå av/på · u tillat utenfor arbeidstid i 1 t (a gjelder økta)
   K         arbeidskøen i den rekkefølgen den starter, og hvor hver sak står; tallet → o åpne · p PR-en ·
             f først i køen · x ta ut. `fleet queue` skriver den ut
