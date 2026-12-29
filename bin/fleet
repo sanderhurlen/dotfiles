@@ -3268,7 +3268,7 @@ AUDIT = {"vuln": ("sårbarheter", "kjente sårbarheter i pakkene som går i prod
          "hygiene": ("hygiene", ".env i git, store filer, døde brancher, gamle stasher")}
 STATS_AGE = 3600  # seconds the stats keep before opening the tab reads them again
 ATTENTION = ("missed", "fail", "unloaded")  # job states that count in the bottom line; warn is only on the row, or it never gets to 0
-FINDS = (("sync", "sync"), ("vuln", "sårbarheter"), ("hygiene", "hygiene"), ("mise", "pins"))
+FINDS = (("sync", "siste sync"), ("vuln", "sårbarheter"), ("hygiene", "hygiene"), ("mise", "pins"))
 WORST = {"fail": 3, "bad": 3, "missing": 2, "warn": 2, "held": 2}  # a repo row's status → how much it matters
 _running = {}  # {(kind, repo | None): Popen}
 
@@ -3285,16 +3285,24 @@ class Audit:
 
 class Repo:
     """A clone under the roots, with its row from each kind of run."""
-    def __init__(self, name, path, rows):
+    def __init__(self, name, path, rows, tree=None):
         self.name, self.path, self.rows, self.key = name, path, rows, f"chores-repo-{path}"
+        self.tree = tree  # chores.checkout(): the main checkout now, not at the last sync
         self.stats = rows.get("stats") or {}
         self.url = self.stats.get("url")
 
     @property
+    def off(self):
+        """The main checkout isn't the default branch as it is on origin."""
+        t = self.tree
+        return bool(t and (t["branch"] != t["main"] or t["behind"] or t["ahead"]))
+
+    @property
     def worst(self):
-        """3 bad, 2 needs me, 1 only something to tidy, 0 nothing."""
-        return max((1 if k == "hygiene" and self.rows[k]["status"] == "warn" else WORST.get(self.rows[k]["status"], 0)
-                    for k, _ in FINDS if k in self.rows), default=0)
+        """3 bad, 2 needs me, 1 only something to tidy, 0 nothing. What sync held back is old news: off says it now."""
+        return max([2 if self.off else 0]
+                   + [1 if k == "hygiene" and self.rows[k]["status"] == "warn" else WORST.get(self.rows[k]["status"], 0)
+                      for k, _ in FINDS if k in self.rows and (k, self.rows[k]["status"]) != ("sync", "held")])
 
 
 def audit_log(kind):
@@ -3329,7 +3337,10 @@ def read_chores():
     """(jobs, audits, repos, proposals) for the tab: the repos most worked in first."""
     state = chores.load_state()
     by = {kind: {r["path"]: r for r in v["repos"]} for kind, v in state.items()}
-    repos = [Repo(n, d, {k: rows[d] for k, rows in by.items() if d in rows}) for n, d in chores.repos([])]
+    ds = chores.repos([])
+    with concurrent.futures.ThreadPoolExecutor(8) as ex:
+        trees_ = list(ex.map(lambda r: chores.checkout(r[1]), ds))
+    repos = [Repo(n, d, {k: rows[d] for k, rows in by.items() if d in rows}, t) for (n, d), t in zip(ds, trees_)]
     repos.sort(key=lambda r: (-r.stats.get("commits30", 0), -(r.stats.get("last") or 0), r.name.lower()))
     return [Job(j) for j in chores.status()], [Audit(k, state.get(k)) for k in AUDIT], repos, proposals()
 
@@ -3344,13 +3355,37 @@ def running(kind, repo=None):
     return (kind, None) in _running or repo is not None and (kind, repo) in _running
 
 
+def tree_text(t):
+    """Repo.tree in words."""
+    main = t["main"]
+    bits = [f"står på {t['branch'] or 'løs HEAD'}, ikke {main}"] if t["branch"] != main else [main]
+    if t["behind"]:
+        bits.append(f"{t['behind']} bak origin/{main}")
+    if t["ahead"]:
+        bits.append(f"{t['ahead']} commit{'s' if t['ahead'] > 1 else ''} som ikke er i origin/{main}")
+    if not t["behind"] and not t["ahead"]:
+        bits.append("oppdatert")
+    if t["changed"]:
+        bits.append(chores.dirty_text(t["changed"], 0) + ("" if t["tracked"] else " (bare nye filer)"))
+    return " · ".join(bits)
+
+
 def repo_chips(r):
     """What the last runs found, in as few words as they go in."""
     out = []
     add = lambda text, tone: out.append((f"  {text}", tone))
     st = lambda k: (r.rows.get(k) or {}).get("status")
-    if st("sync") in ("held", "fail"):
-        add("holdt igjen" if st("sync") == "held" else "fetch feilet", "yellow" if st("sync") == "held" else "red")
+    if t := r.tree:
+        if t["branch"] != t["main"]:
+            add("⎇ " + (fit(t["branch"], 32) if t["branch"] else "løs HEAD"), "yellow")
+        if t["behind"]:
+            add(f"↓{t['behind']}", "yellow")
+        if t["ahead"]:
+            add(f"↑{t['ahead']}", "yellow")
+        if t["changed"]:
+            add(f"±{t['changed']}", "yellow" if t["behind"] and t["tracked"] else "dim")
+    if st("sync") == "fail":
+        add("fetch feilet", "red")
     v = r.rows.get("vuln") or {}
     if (n := v.get("counts")) and v["status"] in ("bad", "warn"):
         hot = [f"{n[s]} {chores.SEV_NAME[s]}" for s in ("critical", "high") if s in n]
@@ -3397,6 +3432,8 @@ def chores_lines(jobs, audits, repos, proposals_, open_=(), at=0.0, error="", wi
     st = [r.stats for r in repos if r.stats]
     note = f"{sum(s['commits30'] for s in st)} commits siste 30d, {sum(s['mine30'] for s in st)} mine · " \
            f"{sum(s['commits30'] > 0 for s in st)} aktive · uke for uke, {chores.WEEKS} uker" if st else "henter statistikk …"
+    n = sum(r.off for r in repos)
+    note = (f"{n} hovedcheckout ikke oppdatert" if n else "alle hovedcheckout oppdatert") + " · " + note
     out += [([], None), (section("repos", "Repoer", len(repos), note), None)]
     w = max((len(rname(r.name)) for r in repos), default=0)
     for r in repos:
@@ -3410,7 +3447,8 @@ def chores_lines(jobs, audits, repos, proposals_, open_=(), at=0.0, error="", wi
                  (f"  {ago(last) if last else '':>4}", "dim")]
         out.append((parts + repo_chips(r), r))
         if r.key in open_:
-            tell = [(label, r.rows[k].get("text") or " · ".join(r.rows[k].get("findings") or []) or "ok")
+            tell = [("checkout", tree_text(r.tree))] if r.tree else []
+            tell += [(label, r.rows[k].get("text") or " · ".join(r.rows[k].get("findings") or []) or "ok")
                     for k, label in FINDS if k in r.rows]
             if s:
                 tell.append(("tall", f"{s['mine30']} av {s['commits30']} commits mine siste 30d · {s['people']} personer siste "
@@ -3449,7 +3487,21 @@ def chores_menu(x):
             if not running(k, x.name):
                 audit(k, x.name)
         return ""
+
+    def home():
+        chores.to_main(x.path)
+        return audit("sync", x.name)
+    t = x.tree or {}
+    fix = []
+    if t and t["branch"] != t["main"]:
+        fix = [("b", f"bytt til {t['main']} og oppdater", home,
+                f"bytt {x.name} fra {t['branch'] or 'løs HEAD'} til {t['main']}?")]
+    elif t and t["behind"] and not t["ahead"]:
+        fix = [("u", f"oppdater {t['main']} (+{t['behind']}), endringene mine legges til side og tilbake", slow(lambda: chores.ff_stashed(x.path)),
+                f"oppdater {x.name} med {chores.dirty_text(t['tracked'], 0)}?")] if t["tracked"] else \
+              [("u", f"oppdater {t['main']} (sync)", lambda: audit("sync", x.name), False)]
     return (x.name, [
+        *fix,
         ("a", "kjør alle auditene for repoet", every, False),
         *[(k[0], f"bare {name}", lambda k=k: audit(k, x.name), False) for k, (name, _) in AUDIT.items()],
         ("p", "bare pins (`chores mise`)", lambda: audit("mise", x.name), False),
@@ -4468,6 +4520,7 @@ def tui(scr, a, engine):
                 except Exception as e:  # nobody else would see it
                     results.append(f"✗ {type(e).__name__}: {e}")
                 wake.set()
+                house_wake.set()
             threading.Thread(target=work_).start()  # not a daemon: q waits for it, so nothing is left half removed
             return
         try:
@@ -5098,8 +5151,10 @@ GUIDE = """\
                  x avvis (foreslås ikke igjen) · k sjekk alle på nytt nå · o åpne run. Agentene vises i fleet.
                  →/← viser hele varselet, hvor det kommer fra og når det ble funnet
   Repoer         mest aktive først: commits per uke i 12 uker, commits siste 30d, siste commit, så funnene:
-                 holdt igjen/fetch feilet (sync) · ☣ sårbarheter · rydd (hygiene) · pins (mise). →/← viser dem i ord
-                 enter → a alle auditene · v/h/p bare én · s sync · c VS Code · o nettleser
+                 ⎇ hovedcheckouten står på en annen branch · ↓ bak origin · ↑ ikke på origin · ±endrede filer (leses hvert
+                 minutt, ↓ mot siste fetch) · fetch feilet (sync) · ☣ sårbarheter · rydd (hygiene) · pins (mise). →/← viser dem i ord
+                 enter → b bytt til main og oppdater · u oppdater main, også med endrede filer (de legges til side og
+                 tilbake) · a alle auditene · v/h/p bare én · s sync · c VS Code · o nettleser
                  Tallene er fra default branch på origin, og leses på nytt når fanen åpnes og de er over en time gamle.
 
 {b}STANDUP{r}  {d}(bare med 5, ikke tab; mitt på tvers av team, siden forrige arbeidsdag){r}

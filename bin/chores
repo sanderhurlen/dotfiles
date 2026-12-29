@@ -232,6 +232,45 @@ def checked_out(d, branch):
     return None
 
 
+def checkout(d):
+    """How the main checkout at d stands against origin's default branch, as last fetched; reads only, no network.
+    {branch (None: detached), main, behind, ahead, changed (paths), tracked (of them, not untracked)}, or None without origin."""
+    main = default_branch(d)
+    if not main:
+        return None
+    n = out(d, "rev-list", "--left-right", "--count", f"HEAD...origin/{main}").split()
+    # no optional locks: fleet asks every minute, and must not be in the way of a git I run
+    lines = [l for l in out(d, "--no-optional-locks", "status", "--porcelain").splitlines() if l]
+    return {"branch": out(d, "symbolic-ref", "--short", "-q", "HEAD") or None, "main": main,
+            "ahead": int(n[0]) if len(n) == 2 else 0, "behind": int(n[1]) if len(n) == 2 else 0,
+            "changed": len(lines), "tracked": sum(not l.startswith("??") for l in lines)}
+
+
+def to_main(d):
+    """Switch the main checkout to the default branch; git refuses when a change would be lost. Raises RuntimeError."""
+    main = default_branch(d)
+    if busy(d):
+        raise RuntimeError("merge/rebase pågår — ikke rørt")
+    rc, _, err = git(d, "switch", main)
+    if rc:
+        raise RuntimeError(f"kom ikke til {main}: {err.splitlines()[0] if err else rc}")
+
+
+def ff_stashed(d):
+    """Fast-forward the default branch, checked out at d, with my changes set aside and put back. Returns how it
+    went; raises RuntimeError. Changes that don't fit any more stay in the stash."""
+    main = default_branch(d)
+    if out(d, "symbolic-ref", "--short", "-q", "HEAD") != main or busy(d):
+        raise RuntimeError(f"står ikke på {main}, eller merge/rebase pågår — ikke rørt")
+    n, stashes = count(d, f"HEAD..origin/{main}"), len(out(d, "stash", "list").splitlines())
+    rc, _, err = git(d, "merge", "--ff-only", "--autostash", "--quiet", f"origin/{main}", timeout=120)
+    if rc:
+        raise RuntimeError(f"fast-forward feilet: {err.splitlines()[-1] if err else rc}")
+    if len(out(d, "stash", "list").splitlines()) > stashes:
+        raise RuntimeError(f"{main} +{n}, men endringene dine kolliderte: løs konflikten i filene, originalen ligger i `git stash`")
+    return f"{main} +{n}, endringene dine er lagt tilbake"
+
+
 def ff(wt, branch, dry):
     """Fast-forward `branch`, checked out at wt, to origin. (status, text)."""
     up = f"origin/{branch}"
@@ -315,10 +354,12 @@ def cmd_sync(a):
     print_rows(rows, {"ok": green("✓"), "info": cyan("→"), "held": yellow("⚠"), "fail": red("✗"), "local": dim("·")})
     held, fail = [r for r in rows if r["status"] == "held"], [r for r in rows if r["status"] == "fail"]
     print(dim(f"\n{len(rows)} repoer · {len(held)} holdt igjen · {len(fail)} feilet"))
+    # it runs every hour: say it when a repo starts failing, not each time it still does
+    before = {r["path"] for r in (load_state().get("sync") or {}).get("repos", []) if r["status"] == "fail"}
     if not a.dry_run:
         save("sync", rows, bool(a.repos))
-    if a.notify and fail:
-        notify(f"sync: {len(fail)} feilet", ", ".join(r["repo"] for r in fail))
+    if a.notify and (new := [r for r in fail if r["path"] not in before]):
+        notify(f"sync: {len(new)} feilet", ", ".join(r["repo"] for r in new))
 
 
 def strip(s):
@@ -725,7 +766,7 @@ def slots(cal, around):
 def when(cal):
     day = WEEKDAYS[(cal["Weekday"] - 1) % 7] if "Weekday" in cal else f"den {cal['Day']}." if "Day" in cal else "hver dag"
     hm = f"{cal['Hour']:02}:{cal.get('Minute', 0):02}" if "Hour" in cal else f"hver time :{cal.get('Minute', 0):02}"
-    return f"{day} {hm}"
+    return hm if day == "hver dag" and "Hour" not in cal else f"{day} {hm}"
 
 
 def launchctl(label):
@@ -949,7 +990,7 @@ def kickstart(label):
 GUIDE = """\
 {b}chores{r} — vedlikehold av alle repoer under {roots}
 
-{b}chores sync{r}  (launchd: hver dag 07:00, eller når Mac-en våkner etter det)
+{b}chores sync{r}  (launchd: hver time, eller når Mac-en våkner; varsler bare om repoer som ikke feilet sist)
   Henter alle repoer (fetch --prune) og fast-forwarder default branch (main/master, fra origin/HEAD).
   Rører aldri noe som kan gå tapt:
     ✓  på main: fast-forward når ingen sporede filer er endret, ellers ⚠ «ikke rørt»
