@@ -14,7 +14,6 @@
 #                            autopilot: starts review/fix agents by itself, weekdays 07–17 (~/.config/fleet/config.toml),
 #                            and triages new Issues/Bugs assigned to me (`wi triage --save`; enter → t to approve);
 #                            keeps the Mac from idle-sleeping while it runs (caffeinate -i);
-#                            shows `wp upkeep`'s pipeline-warning proposals: nothing is created until I accept one
 #                            work queue: enter → k on a work item; autopilot starts it when there's room, if
 #                            `wi solo` says an agent can do it alone (/solo-ticket → draft PR)
 #   fleet queue              the work queue and how each item in it stands (K in the list)
@@ -42,7 +41,7 @@
 # agent on a PR or work item shows on its row and goes when it does.
 # Three tabs (1/2/3, or tab for the next) and three only 4, 5 and 6 open: «fleet», the list; «tower», what waits for me — mail and Teams; «solar», my merged
 # PRs that aren't in prod yet, by repo (ado/solar.py), approved from there; «chores» (4), my launchd jobs, the audits
-# (`chores vuln|hygiene`) and how each repo stands; «standup» (5), what is mine since the last workday (`standup meg`); «ops» (6), the Operations meeting and its tiltak (bin/ops). Mail and Teams text is never written to screen.txt/state.json, only counts.
+# (`chores vuln|hygiene`), `wp upkeep`'s pipeline-warning proposals (nothing is created until I accept one) and how each repo stands; «standup» (5), what is mine since the last workday (`standup meg`); «ops» (6), the Operations meeting and its tiltak (bin/ops). Mail and Teams text is never written to screen.txt/state.json, only counts.
 # TUI: ? what fleet does · 1–6 fleet/tower/solar/chores/standup/ops · ↑↓/jk move · enter (or m) actions for the row, starting its agent on top · →/← unfold/fold a map, spec or iteration · o open · a all PRs · ←/→ in the PR list: reviewed PRs · A autopilot · J launchd jobs · r refresh · q quit
 
 import argparse
@@ -959,6 +958,50 @@ class Proposal:
         self.id, self.p, self.key = k, p, f"upkeep-{k}"
         self.title, self.repos = p["title"], list(p["repos"])
         self.url = next((h["url"] for hs in p["repos"].values() for h in hs), None)
+        self.mark = f"{k}:{','.join(sorted(self.repos))}"  # what I've seen: a repo more makes it new again
+        self.new = False  # not on screen in the chores tab yet
+
+
+def proposals():
+    try:
+        with open(SEEN) as f:
+            seen = set(json.load(f))
+    except (OSError, ValueError):
+        seen = set()
+    out = [Proposal(k, p) for k, p in wp.proposals()]
+    for x in out:
+        x.new = x.mark not in seen
+    return out
+
+
+def saw(ps):
+    """I've had these proposals on screen: they no longer count in the bottom line. Those gone are forgotten."""
+    os.makedirs(OUT, exist_ok=True)
+    tmp = f"{SEEN}.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump([x.mark for x in ps], f)
+    os.replace(tmp, SEEN)
+    for x in ps:
+        x.new = False
+
+
+def proposal_text(x, width):
+    """[(label, line)] for an unfolded proposal: the whole messages, where they come from, and since when."""
+    out = []
+    def add(label, text):
+        for n, l in enumerate(textwrap.wrap(text, max(20, width - 22)) or [""]):
+            out.append(("" if n else label, l))
+    for n, m in enumerate(x.p["messages"]):
+        add("" if n else "varsel", m)
+    runs = {}  # a portal problem has a hit per message, so the same run comes more than once
+    for repo, hs in x.p["repos"].items():
+        for h in hs:
+            jobs = runs.setdefault((repo, h["pipeline"], h["number"]), [])
+            jobs += [w for w in h["where"] if w not in jobs]
+    for n, ((repo, pipeline, number), jobs) in enumerate(runs.items()):
+        add("" if n else "hvor", f"{pipeline} {number} ({repo}): {', '.join(jobs)}")
+    add("funnet", chores.rel(x.p["found"]))
+    return out
 
 
 def accept(x):
@@ -985,7 +1028,6 @@ class Snapshot:
         self.cleaned = []  # result lines of what this refresh removed
         self.auto, self.autohead, self.news = {}, "", []  # autopilot: {key: chip}, header text, failures no row shows
         self.merged = []  # Mine: my PRs that completed since the last snapshot
-        self.proposals = []  # Proposal: `wp upkeep`'s, waiting for me to accept or skip
 
 
 def snapshot(everyone, clean=False):
@@ -1022,7 +1064,6 @@ def snapshot(everyone, clean=False):
         w.prs = by_pr.get(w.id, [])
     s.orphans = orphans(raw, {x.key for x in flat + others + s.mine + s.groups})
     s.links = links(raw, s.mine)
-    s.proposals = [Proposal(k, p) for k, p in wp.proposals()]
     ts_ = trees()
     by_id = {}
     for t in ts_:
@@ -2846,17 +2887,6 @@ def menu(x, pilot=None, agents_=None):
              f"{' (' + ', '.join(x.reasons) + ')' if x.reasons else ''}?"),
             ("v", "VS Code i worktreet", lambda: open_code(x.tree.main, x.tree.path), False),
             *([("o", "åpne work item", lambda: subprocess.run(["open", x.url]) and "", False)] if x.url else [])])
-    if isinstance(x, Proposal):
-        n, s_ = len(x.repos), "s" if len(x.repos) > 1 else ""
-        what = "Issue" if x.p["portal"] else f"{n} Task{s_} i #{x.p['issue']}" if x.p["issue"] else f"Issue + {n} Task{s_}"
-        agents_ = f"{n} agent{'er' if n > 1 else ''}"
-        return (f"⚠ {x.title[:50]}", [
-            *([] if x.p["portal"] else [("f", f"fiks nå: {agents_}, uten work item", lambda: fix_now(x),
-                                         f"start {agents_} for «{x.title[:40]}»?")]),
-            ("w", f"via work item: {what}" + ("" if x.p["portal"] else f" + {agents_}"), lambda: accept(x),
-             f"opprett {what} for «{x.title[:40]}»?"),
-            ("x", "avvis (foreslås ikke igjen)", lambda: wp.skip(x.id), False),
-            *([("o", "åpne run", lambda: subprocess.run(["open", x.url]) and "", False)] if x.url else [])])
     if isinstance(x, Gone):
         return (f"#{x.id} {x.title[:50]}", [
             ("t", f"ta tilbake (tildel meg, {OLD} nye dager)", lambda: take(x), False),
@@ -3227,14 +3257,17 @@ def solar_json(batches):
 
 
 # ── chores ──────────────────────────────────────────────────────────────────
-# The fourth tab, only by its number: the launchd jobs, the audits I start myself, and every repo with what the
-# last runs said about it. All of it is read from `chores status` and chores.json; the runs are bin/chores.
+# The fourth tab, only by its number: the launchd jobs, the audits I start myself, the pipeline warnings `wp upkeep`
+# proposes to fix, and every repo with what the last runs said about it. Read from `chores status`, chores.json and
+# wp.proposals(); the runs are bin/chores and bin/wp.
 
 CHORES_BIN = os.path.join(os.path.dirname(WI), "chores")
+SEEN = os.path.join(OUT, "proposals-seen.json")  # [Proposal.mark]
+UPKEEP = "upkeep"  # the kind of run that looks for pipeline warnings again: `wp upkeep -A`, not bin/chores
 AUDIT = {"vuln": ("sårbarheter", "kjente sårbarheter i pakkene som går i produksjon"),
          "hygiene": ("hygiene", ".env i git, store filer, døde brancher, gamle stasher")}
 STATS_AGE = 3600  # seconds the stats keep before opening the tab reads them again
-ATTENTION = ("missed", "warn", "fail", "unloaded")  # job states that count in the bottom line
+ATTENTION = ("missed", "fail", "unloaded")  # job states that count in the bottom line; warn is only on the row, or it never gets to 0
 FINDS = (("sync", "sync"), ("vuln", "sårbarheter"), ("hygiene", "hygiene"), ("mise", "pins"))
 WORST = {"fail": 3, "bad": 3, "missing": 2, "warn": 2, "held": 2}  # a repo row's status → how much it matters
 _running = {}  # {(kind, repo | None): Popen}
@@ -3269,12 +3302,13 @@ def audit_log(kind):
 
 
 def audit(kind, repo=None):
-    """Starts `chores <kind> [repo]` on its own, so it goes on when fleet closes; the row says it runs."""
+    """Starts `chores <kind> [repo]` (UPKEEP: `wp upkeep -A`) on its own, so it goes on when fleet closes; the row says it runs."""
     if any(k == kind and (r is None or repo is None or r == repo) for k, r in _running):
         raise RuntimeError(f"{kind} kjører allerede")
     os.makedirs(OUT, exist_ok=True)
+    argv = [os.path.join(os.path.dirname(WI), "wp"), "upkeep", "-A"] if kind == UPKEEP else [CHORES_BIN, kind, *([repo] if repo else [])]
     with open(audit_log(kind), "w") as log:
-        _running[kind, repo] = subprocess.Popen([CHORES_BIN, kind, *([repo] if repo else [])], stdin=subprocess.DEVNULL,
+        _running[kind, repo] = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
                                                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     return ""
 
@@ -3287,17 +3321,17 @@ def audits_done():
         del _running[k]
         if p.returncode:
             said = [l.strip() for l in chores.tail(audit_log(k[0])) if l.strip()]
-            bad.append(f"✗ chores {k[0]}: {said[-1] if said else f'exit {p.returncode}'}")
+            bad.append(f"✗ {'wp' if k[0] == UPKEEP else 'chores'} {k[0]}: {said[-1] if said else f'exit {p.returncode}'}")
     return len(done), bad
 
 
 def read_chores():
-    """(jobs, audits, repos) for the tab: the repos most worked in first."""
+    """(jobs, audits, repos, proposals) for the tab: the repos most worked in first."""
     state = chores.load_state()
     by = {kind: {r["path"]: r for r in v["repos"]} for kind, v in state.items()}
     repos = [Repo(n, d, {k: rows[d] for k, rows in by.items() if d in rows}) for n, d in chores.repos([])]
     repos.sort(key=lambda r: (-r.stats.get("commits30", 0), -(r.stats.get("last") or 0), r.name.lower()))
-    return [Job(j) for j in chores.status()], [Audit(k, state.get(k)) for k in AUDIT], repos
+    return [Job(j) for j in chores.status()], [Audit(k, state.get(k)) for k in AUDIT], repos, proposals()
 
 
 def stats_old():
@@ -3331,7 +3365,7 @@ def repo_chips(r):
     return out
 
 
-def chores_lines(jobs, audits, repos, open_=(), at=0.0, error=""):
+def chores_lines(jobs, audits, repos, proposals_, open_=(), at=0.0, error="", width=120):
     """[(parts, row | None)] for the tab, like lines()."""
     out = [([("⚠ ", "yellow"), (error, "yellow")], None)] if error else []
     if not at:
@@ -3351,6 +3385,15 @@ def chores_lines(jobs, audits, repos, open_=(), at=0.0, error=""):
         said = "kjører …" if on else f"{AUDIT[x.kind][1]} · aldri kjørt" if not x.got else \
             f"sist {chores.rel(x.got['at'])} · {chores.summary(x.kind, rows)}"
         out.append(([(f"  {icon} ", t), (AUDIT[x.kind][0].ljust(w), None), (f"  {said}", "flex-dim")], x))
+    if proposals_:
+        out += [([], None), (section("warn", "Pipeline-varsler", len(proposals_), "sjekker på nytt …" if running(UPKEEP) else "forslag fra wp upkeep, ingenting opprettet"), None)]
+        for x in proposals_:
+            to = f"#{x.p['issue']}" if x.p["issue"] else "ny Issue"
+            out.append(([("  ⚠ ", "yellow"), ("ny  " if x.new else "", "yellow"), (x.title[:70], None), (f"  {to}", "dim"),
+                         ("  ", None), (f"{'portalen' if x.p['portal'] else ', '.join(x.repos)}",
+                                        "cyan" if x.p["portal"] else hue(x.repos[0] if x.repos else ""))], x))
+            if x.key in open_:
+                out += [([(f"      {label:<12} ", "dim"), (text, "dim")], None) for label, text in proposal_text(x, width)]
     st = [r.stats for r in repos if r.stats]
     note = f"{sum(s['commits30'] for s in st)} commits siste 30d, {sum(s['mine30'] for s in st)} mine · " \
            f"{sum(s['commits30'] > 0 for s in st)} aktive · uke for uke, {chores.WEEKS} uker" if st else "henter statistikk …"
@@ -3381,6 +3424,20 @@ def chores_menu(x):
     less = lambda argv: subprocess.run(argv) and ""
     if isinstance(x, Job):
         return job_menu(x.j)
+    if isinstance(x, Proposal):
+        n, s_ = len(x.repos), "s" if len(x.repos) > 1 else ""
+        what = "Issue" if x.p["portal"] else f"{n} Task{s_} i #{x.p['issue']}" if x.p["issue"] else f"Issue + {n} Task{s_}"
+        agents_ = f"{n} agent{'er' if n > 1 else ''}"
+        open_run = [("o", "åpne run", lambda: subprocess.run(["open", x.url]) and "", False)] if x.url else []
+        if running(UPKEEP):  # it's rewriting the proposals: a decision now could get lost
+            return (f"⚠ {x.title[:50]} · sjekker på nytt …", open_run)
+        return (f"⚠ {x.title[:50]}", [
+            *([] if x.p["portal"] else [("f", f"fiks nå: {agents_}, uten work item", lambda: fix_now(x),
+                                         f"start {agents_} for «{x.title[:40]}»?")]),
+            ("w", f"via work item: {what}" + ("" if x.p["portal"] else f" + {agents_}"), lambda: accept(x),
+             f"opprett {what} for «{x.title[:40]}»?"),
+            ("x", "avvis (foreslås ikke igjen)", lambda: wp.skip(x.id), False),
+            ("k", "sjekk alle på nytt nå (`wp upkeep -A`)", lambda: audit(UPKEEP), False), *open_run])
     if isinstance(x, Audit):
         return (f"{AUDIT[x.kind][0]}: {AUDIT[x.kind][1]}", [
             ("k", "kjør for alle repoene", lambda: audit(x.kind), False),
@@ -3891,14 +3948,6 @@ def lines(snap, everyone, open_=(), done=False):
                 shown.add(m.group.key)
                 out.append((bundle_row(m.group), m.group))
                 out += [(mine_row(snap, n, wmine, "  "), n) for n in m.group.prs]
-    if snap.proposals:
-        out.append(([], None))
-        out.append((section("warn", "Pipeline-varsler", len(snap.proposals), "forslag fra wp upkeep, ingenting opprettet"), None))
-        for x in snap.proposals:
-            to = f"#{x.p['issue']}" if x.p["issue"] else "ny Issue"
-            out.append(([("⚠ ", "yellow"), (x.title[:70], None), (f"  {to}", "dim"),
-                         ("  ", None), (f"{'portalen' if x.p['portal'] else ', '.join(x.repos)}",
-                                        "cyan" if x.p["portal"] else hue(x.repos[0] if x.repos else ""))], x))
     def clean_row(c, lead=("🧹 ", None)):
         where_ = f"{os.path.basename(c.tree.main)}/…/{os.path.basename(c.tree.path)}"
         busy = c.tree.path in TIDYING
@@ -4049,7 +4098,7 @@ def write_state(snap, everyone, open_=(), cur=None, msg="", done=False, turn=Non
         "pipelineProposals": [{"key": x.id, "title": x.title, "issue": x.p["issue"], "portal": x.p["portal"],
                                "repos": x.repos, "messages": x.p["messages"], "found": x.p["found"],
                                "fixNow": f"wp upkeep --fix {x.id}", "viaWorkItem": f"wp upkeep --ok {x.id}",
-                               "skip": f"wp upkeep --skip {x.id}"} for x in snap.proposals],
+                               "skip": f"wp upkeep --skip {x.id}"} for x in proposals()],
         "cleanedThisRefresh": snap.cleaned, "cleanupLog": LOG,
         "autopilot": {"status": snap.autohead or None, "rows": {k: c for k, (c, _) in snap.auto.items()},
                       "config": CONFIG, "state": Pilot.PATH},
@@ -4277,7 +4326,7 @@ def tui(scr, a, engine):
     loading = True
     tab, saved = "fleet", {}  # one of TABS; the other tabs' (key, sel, top)
     sun, sun_wake = ([], [], 0.0), threading.Event()  # solar: (batches, errors, when read)
-    house, house_wake = (([], [], []), 0.0, ""), threading.Event()  # chores: (read_chores(), when, error)
+    house, house_wake = (([], [], [], []), 0.0, ""), threading.Event()  # chores: (read_chores(), when, error)
     stand, stand_wake = ([], 0.0, "", {}, False), threading.Event()  # standup: (sections, when, error, summary, writing)
     board, board_wake = (None, [], 0.0, ""), threading.Event()  # ops: (meeting, tiltak, when, error)
     rewrite = threading.Event()  # w: write the summary now, though it isn't due
@@ -4289,9 +4338,14 @@ def tui(scr, a, engine):
     results = []  # how the slow actions went, for the line
     told = set()  # failures that came by themselves and have been shown
 
+    def leave():
+        if tab == "chores" and any(x.new for x in house[0][3]):
+            saw(house[0][3])
+
     def switch(to):
         nonlocal tab, key, sel, top
         saved[tab] = (key, sel, top)
+        leave()
         tab = to
         key, sel, top = saved.get(to, (None, 0, 0))
         if to == "chores":
@@ -4492,7 +4546,7 @@ def tui(scr, a, engine):
         results += bad
         sun_, house_, stand_, board_ = sun, house, stand, board  # the same ones for this frame
         ls = turn_lines(turn, open_) if tab == "tower" else solar_lines(*sun_) if tab == "solar" else \
-            chores_lines(*house_[0], open_, *house_[1:]) if tab == "chores" else \
+            chores_lines(*house_[0], open_, *house_[1:], scr.getmaxyx()[1]) if tab == "chores" else \
             standup_lines(*stand_, scr.getmaxyx()[1]) if tab == "standup" else ops_lines(*board_) if tab == "ops" else \
             lines(s, a.all, open_, a.reviewed)
         rows = [x for _, x in ls if x is not None]
@@ -4561,14 +4615,14 @@ def tui(scr, a, engine):
                 put(by + n, bx + 3, "↵" if n == 1 else k_, 1, pal["yellow"] | curses.A_BOLD)
         out_ = sum(len(b.prs) for b in sun_[0])
         count = {"tower": turn.n, "solar": out_}
-        if n := sum(x.j["status"] in ATTENTION for x in house_[0][0]):
+        if n := sum(x.j["status"] in ATTENTION for x in house_[0][0]) + sum(x.new for x in house_[0][3]):
             count["chores"] = f"⚠{n}"
         if n := ops_attention(*board_[:2]):
             count["ops"] = f"⚠{n}"
         tabs = " · ".join(f"{n} {t}" + (f" ({count[t]})" if count.get(t) else "") for n, t in enumerate(ALL_TABS, 1) if t != tab)
         keys = f"{tabs} · ↑↓ flytt · enter valg · o åpne · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "tower" else \
             f"{tabs} · ↑↓ flytt · enter valg · o åpne · J jobber · ? hjelp · r oppdater · q avslutt" if tab == "solar" else \
-            f"{tabs} · ↑↓ flytt · enter valg · →/← fold ut/inn repo · o åpne · ? hjelp · r oppdater · q avslutt" if tab == "chores" else \
+            f"{tabs} · ↑↓ flytt · enter valg · →/← fold ut/inn · o åpne · ? hjelp · r oppdater · q avslutt" if tab == "chores" else \
             f"{tabs} · ↑↓ flytt · enter valg · o åpne · c kopier alt · s kopier sammendraget · w skriv det på nytt · ? hjelp · r oppdater · q avslutt" if tab == "standup" else \
             f"{tabs} · ↑↓ flytt · enter valg · o åpne · ? hjelp · r oppdater · q avslutt" if tab == "ops" else \
             f"{tabs} · ↑↓ flytt · enter valg · →/← fold ut/inn kart/spec/iterasjon · o åpne · a {'mine' if a.all else 'alle'} PRer · K kø · A autopilot · J jobber · ? hjelp · r oppdater · q avslutt" \
@@ -4649,6 +4703,7 @@ def tui(scr, a, engine):
             continue
         moved = sel
         if k in (ord("q"), 27):
+            leave()
             return
         elif k in (curses.KEY_DOWN, ord("j")):
             sel += 1
@@ -4733,7 +4788,7 @@ def tui(scr, a, engine):
         elif tab == "chores":
             if k in (10, 13, curses.KEY_ENTER, ord("m")):
                 pop = chores_menu(cur)
-            elif isinstance(cur, Repo) and k in (ord(" "), curses.KEY_RIGHT, curses.KEY_LEFT, ord("h"), ord("l")):
+            elif isinstance(cur, (Repo, Proposal)) and k in (ord(" "), curses.KEY_RIGHT, curses.KEY_LEFT, ord("h"), ord("l")):
                 unfold = k in (curses.KEY_RIGHT, ord("l")) or k == ord(" ") and cur.key not in open_
                 open_ = open_ | {cur.key} if unfold else open_ - {cur.key}
             elif k == ord("o") and cur.url:
@@ -5034,10 +5089,14 @@ GUIDE = """\
                  venter den: a godkjenn steget (2–9: de andre stegene som venter), spør alltid først ·
                  underveis: f følg (`wp follow`: varsel når den venter på godkjenning eller er ferdig), igjen: slutt
 
-{b}CHORES{r}  {d}(bare med 4, ikke tab; ⚠n i bunnlinja er jobber som er forfalt, feilet eller trenger deg){r}
+{b}CHORES{r}  {d}(bare med 4, ikke tab; ⚠n i bunnlinja er jobber som er forfalt eller feilet, og pipeline-varsler du ikke har sett){r}
   Jobber         launchd-jobbene (samme som J): enter → i hva den gjør og hva som feilet · k kjør nå · l loggen
   Auditer        sårbarheter (`chores vuln`) og hygiene (`chores hygiene`): enter → k kjør for alle repoene. Går i
                  bakgrunnen, også når fleet lukkes. Ingenting rettes.
+  Pipeline-varsler  forslag fra `wp upkeep` (launchd kl 11), ingenting er opprettet ennå: enter →
+                 f fiks nå (agent per repo, uten work item) · w via work item (Issue + Task og agent per repo) ·
+                 x avvis (foreslås ikke igjen) · k sjekk alle på nytt nå · o åpne run. Agentene vises i fleet.
+                 →/← viser hele varselet, hvor det kommer fra og når det ble funnet
   Repoer         mest aktive først: commits per uke i 12 uker, commits siste 30d, siste commit, så funnene:
                  holdt igjen/fetch feilet (sync) · ☣ sårbarheter · rydd (hygiene) · pins (mise). →/← viser dem i ord
                  enter → a alle auditene · v/h/p bare én · s sync · c VS Code · o nettleser
@@ -5148,9 +5207,6 @@ GUIDE = """\
                          r rydd ferdig fix-agent (sesjon, worktree, lokal branch; bare når alt er pushet) ·
                          p post svar-utkastet · z demp/slå på autopilot · n kjør auto nå · o åpne
               agent      x fjern (stop + rm) · s stopp
-              pipeline-varsel  forslag fra `wp upkeep` (launchd kl 11) — ingenting er opprettet ennå:
-                         f fiks nå (agent per repo, uten work item) · w via work item (Issue + Task og agent per repo) ·
-                         x avvis (foreslås ikke igjen) · o åpne run
             complete, abandon og «rydd likevel» (f) spør først, bare y/n svarer; x på en agent gjør det med en gang. esc lukker menyen.
   v         VS Code i itemets worktree (⎇ på linja). Kopierer .env* fra hovedtreet dit
             worktreet har mappa men ikke fila — eksisterende filer røres ikke.

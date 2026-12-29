@@ -702,7 +702,7 @@ ABOUT = {
     "chores-mise": "Sjekker at hvert repo pinner runtimene det trenger (node, pnpm, dotnet, python, …), at pinnene\n"
                    "er enige med hverandre, og at de treffer baseline i {config} [chores.baseline].",
     "chores-pipelines": "Leser varslene i siste kjøring av hver pipeline (`wp upkeep -A`) og foreslår hva som bør fikses.\n"
-                        "Oppretter ingenting; forslagene avgjøres i fleet, under «Pipeline-varsler».",
+                        "Oppretter ingenting; forslagene avgjøres i fleet, fanen chores (4), under «Pipeline-varsler».",
     "pg-token": "Henter et ferskt Entra-token med az-innloggingen og skriver det i ~/.pgpass, så psql og DataGrip\n"
                 "kobler til Azure Postgres uten å lime inn token. Tokenet varer ~1 time, derfor hvert 30. minutt.",
 }

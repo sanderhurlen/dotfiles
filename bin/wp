@@ -855,8 +855,8 @@ def find_upkeep(a, save=True):
     is proposed again only for repos it has no Task for, and one fixed now only for repos it hasn't
     fixed the last FIXING seconds; a skipped one keeps its proposal up to date
     but isn't returned. Returns [(key, proposal, new)]: new = not proposed like this before."""
+    rs = latest(a)  # slow, so before the state is read: a decision made meanwhile isn't overwritten
     state, out, seen = upkeep_state(), [], set()
-    rs = latest(a)
     for msgs, repos, portal in problems(rs):
         # a portal problem is known by its title, so a new service connection lands in the same Issue
         key = hashlib.sha1((portal or "\n".join(sorted(msgs))).encode()).hexdigest()[:12]
@@ -1001,7 +1001,7 @@ def cmd_upkeep(a):
     if a.all and not (a.dry_run or a.pipeline or a.branch or a.mine or a.waiting):  # what launchd runs: `chores status` and fleet read it
         load("chores").save("pipelines", [], text=f"{len(found)} forslag" + (f" · {len(news)} nye" if news else ""))
     if a.notify and news:
-        notify(f"{len(news)} nye pipeline-varsler", "avgjør i fleet: " + "; ".join(news))
+        notify(f"{len(news)} nye pipeline-varsler", "avgjør i fleet → chores (4): " + "; ".join(news))
 
 
 def cmd_open(a):
@@ -1026,7 +1026,7 @@ GUIDE = """\
                           samlet per melding: hvilke pipelines og jobber som har den
   wp upkeep [filtre]      varslene om selve pipelinene (ikke kompilatorvarsler) → forslag, ett per problem
                           med nøkkel. Oppretter ingenting i ADO; launchd kjører `wp upkeep -A --notify` kl 11
-                          og varsler om nye forslag. Avgjør i fleet (seksjonen «Pipeline-varsler») eller her:
+                          og varsler om nye forslag. Avgjør i fleet (fanen chores, «Pipeline-varsler») eller her:
   wp upkeep --fix <nøkkel> fiks nå: en fleet-agent per repo fikser i worktree fleet-upkeep-<nøkkel> og lager
                           PR, uten work items. Repoene foreslås ikke igjen på 7 dager
   wp upkeep --ok <nøkkel> via work item: én Issue (tags {tags}, gjeldende sprint, tildelt meg), en Task
